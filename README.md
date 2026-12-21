@@ -23,6 +23,9 @@ cliquez sur « Informations complémentaires » puis « Exécuter quand même »
   bascule automatique en rendu logiciel si OpenGL n'est pas disponible (ou `--logiciel`)
 - **SCU dynamique (F6)** : survolez une face plane d'un solide pour dessiner directement dessus
   (boîte, cylindre, cône, rectangle, cercle, ligne…), la hauteur part perpendiculairement à la face
+- **Mise en plan** (`MEP`, Ctrl+P) : vues de face, dessus et gauche (projection européenne) et perspective,
+  arêtes cachées en pointillés, cotes d'encombrement, cartouche, A4/A3, échelle normalisée ;
+  **export PDF** et **impression**
 - Ligne de commande façon AutoCAD, accrochages aux objets, ortho, grille, calques
 - Fichiers `.mcad`, **import DXF** (lignes, polylignes, cercles, arcs, splines, blocs, calques),
   export **DXF** (3D) et **STL** (impression 3D)

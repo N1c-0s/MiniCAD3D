@@ -20,13 +20,14 @@ import sys
 import json
 import math
 
-from PySide6.QtCore import Qt, QPointF, QRectF, QTimer
+from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, QDate
 from PySide6.QtGui import (QPainter, QPen, QColor, QFont, QPolygonF, QAction,
                            QKeySequence, QPixmap, QIcon, QPalette)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                                QHBoxLayout, QLineEdit, QPlainTextEdit, QLabel,
                                QToolBar, QComboBox, QFileDialog, QMessageBox,
-                               QInputDialog, QColorDialog, QToolButton)
+                               QInputDialog, QColorDialog, QToolButton, QDialog,
+                               QFormLayout, QCheckBox, QPushButton)
 
 from array import array
 
@@ -94,6 +95,7 @@ COMMANDS = {
     "REV": "REVOLVE", "REVOLUTION": "REVOLVE", "RÉVOLUTION": "REVOLVE", "REVOLVE": "REVOLVE",
     "CH": "CHAMFER", "CHANFREIN": "CHAMFER", "CHANFREINARETE": "CHAMFER", "CHAMFER": "CHAMFER",
     "IMPORT": "IMPORT", "IMPORTER": "IMPORT", "DXFIN": "IMPORT",
+    "MEP": "PLAN", "MISEENPLAN": "PLAN", "PLAN": "PLAN", "LAYOUT": "PLAN", "PDF": "PLAN",
     "PRESSPULL": "PRESSPULL", "PRESSER": "PRESSPULL", "TIRER": "PRESSPULL",
     "DESSUS": "V_TOP", "HAUT": "V_TOP", "TOP": "V_TOP",
     "FACE": "V_FRONT", "AVANT": "V_FRONT", "FRONT": "V_FRONT",
@@ -143,6 +145,8 @@ SOLIDES 3D : BO boîte · CY cylindre · CONE · SP sphère · EXT extrusion (d'
 REV RÉVOLUTION : choisissez des profils fermés, Entrée, puis l'axe (2 points, ou X / Y / Z) et l'angle (Entrée = 360°).
 RA RACCORD (congé) · CH CHANFREIN : cliquez les arêtes d'un solide, droites ou circulaires (elles s'éclairent),
   tapez le rayon / la distance si besoin, puis Entrée. Arête saillante = matière retirée, rentrante = ajoutée.
+MEP MISE EN PLAN (Ctrl+P) : vues de face, dessus, gauche (projection européenne) + perspective, arêtes cachées,
+  cotes d'encombrement, cartouche, A4/A3 ; export PDF et impression.
 IMPORT : importe un fichier DXF (lignes, polylignes, cercles, arcs, splines, blocs) ; PT extrude ensuite les contours fermés.
 PT PRESSER/TIRER : cliquez une face d'un solide puis tirez (ajoute de la matière) ou enfoncez (en retire) ;
   sur un rectangle, cercle ou polyligne fermée, PT l'extrude directement.
@@ -1559,6 +1563,9 @@ class CanvasLogic:
         if cmd == "IMPORT":
             self.win.import_dxf()
             return
+        if cmd == "PLAN":
+            self.win.open_plan()
+            return
         if cmd in ("FILLET", "CHAMFER") and not HAS_MANIFOLD:
             self.win.log("Congés/chanfreins indisponibles : tapez  pip install numpy manifold3d")
             return
@@ -2779,6 +2786,492 @@ if HAS_GL:
             p.end()
 
 
+# ================================================================ mise en plan
+
+try:
+    from PySide6.QtGui import QPdfWriter, QPageSize, QPageLayout
+    from PySide6.QtCore import QMarginsF
+    HAS_PDF = True
+except Exception:
+    HAS_PDF = False
+try:
+    from PySide6.QtPrintSupport import QPrinter, QPrintDialog
+    HAS_PRINT = True
+except Exception:
+    HAS_PRINT = False
+
+SHEETS = {"A4 paysage": (297.0, 210.0), "A3 paysage": (420.0, 297.0)}
+SCALES = [("10:1", 10.0), ("5:1", 5.0), ("2:1", 2.0), ("1:1", 1.0), ("1:2", 0.5), ("1:5", 0.2),
+          ("1:10", 0.1), ("1:20", 0.05), ("1:50", 0.02), ("1:100", 0.01), ("1:200", 0.005)]
+DRAW_VIEWS = {"front": (-90.0, 0.0, "VUE DE FACE"), "top": (-90.0, 90.0, "VUE DE DESSUS"),
+              "left": (180.0, 0.0, "VUE DE GAUCHE"), "iso": (-45.0, 35.264, "PERSPECTIVE ISOMÉTRIQUE")}
+
+
+def view_axes(yaw, pitch):
+    a, b = math.radians(yaw), math.radians(pitch)
+    D = (math.cos(b) * math.cos(a), math.cos(b) * math.sin(a), math.sin(b))
+    R = (-math.sin(a), math.cos(a), 0.0)
+    return R, cross(D, R), D
+
+
+def compute_view(doc, yaw, pitch, res=1400):
+    """Arêtes d'une vue en projection orthogonale, séparées en vues / cachées (lignes 2D, unités du modèle)."""
+    R, U, D = view_axes(yaw, pitch)
+    segs, tris = [], []
+    for e in doc.entities:
+        t = e["type"]
+        if t == "solid":
+            V, T = to_indexed(e)
+            if not T:
+                continue
+            feat = mesh_features(V, T)
+            front = [dot(norm(cross(sub(V[b], V[a]), sub(V[c], V[a]))), D) > 1e-6 for a, b, c in T]
+            around = {}
+            for ti, (a, b, c) in enumerate(T):
+                for i, j in ((a, b), (b, c), (c, a)):
+                    around.setdefault((min(i, j), max(i, j)), []).append(ti)
+            for key, tl in around.items():
+                if key in feat:
+                    segs.append((V[key[0]], V[key[1]]))
+                elif len(tl) == 2 and front[tl[0]] != front[tl[1]]:
+                    segs.append((V[key[0]], V[key[1]]))   # silhouette d'une surface courbe
+            tris += [(V[a], V[b], V[c]) for a, b, c in T]
+        elif t in ("line", "pline", "circle"):
+            for pl in entity_wire(e):
+                segs += list(zip(pl, pl[1:]))
+    if not segs:
+        return {"vis": [], "hid": [], "bbox": None}
+    Rn, Un, Dn = np.array(R), np.array(U), np.array(D)
+    S = np.array(segs, dtype=float)                       # (n, 2, 3)
+    pts = S.reshape(-1, 3)
+    if tris:
+        Tr = np.array(tris, dtype=float)                  # (m, 3, 3)
+        pts = np.vstack([pts, Tr.reshape(-1, 3)])
+    X, Y = pts @ Rn, pts @ Un
+    x0, x1, y0, y1 = X.min(), X.max(), Y.min(), Y.max()
+    bbox = (float(x0), float(y0), float(x1), float(y1))
+    vis, hid = [], []
+    sx, sy, sz = S @ Rn, S @ Un, S @ Dn                   # (n, 2)
+    if not tris:
+        vis = [(sx[k, 0], sy[k, 0], sx[k, 1], sy[k, 1]) for k in range(len(S))]
+        return {"vis": vis, "hid": hid, "bbox": bbox}
+    pix = max(x1 - x0, y1 - y0, 1e-9) / res
+    nx, ny = int((x1 - x0) / pix) + 3, int((y1 - y0) / pix) + 3
+    zbuf = np.full((ny, nx), -np.inf)
+    tx, ty, tz = (Tr @ Rn - x0) / pix, (Tr @ Un - y0) / pix, Tr @ Dn
+    for k in range(len(Tr)):
+        ax, bx, cx = tx[k]
+        ay, by, cy = ty[k]
+        den = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+        if abs(den) < 1e-12:
+            continue
+        i0, i1 = max(int(math.floor(min(ax, bx, cx))), 0), min(int(math.ceil(max(ax, bx, cx))), nx - 1)
+        j0, j1 = max(int(math.floor(min(ay, by, cy))), 0), min(int(math.ceil(max(ay, by, cy))), ny - 1)
+        if i1 < i0 or j1 < j0:
+            continue
+        gx, gy = np.meshgrid(np.arange(i0, i1 + 1, dtype=float), np.arange(j0, j1 + 1, dtype=float))
+        l1 = ((by - cy) * (gx - cx) + (cx - bx) * (gy - cy)) / den
+        l2 = ((cy - ay) * (gx - cx) + (ax - cx) * (gy - cy)) / den
+        l3 = 1.0 - l1 - l2
+        inside = (l1 >= -1e-6) & (l2 >= -1e-6) & (l3 >= -1e-6)
+        if not inside.any():
+            continue
+        z = l1 * tz[k, 0] + l2 * tz[k, 1] + l3 * tz[k, 2]
+        sub_z = zbuf[j0:j1 + 1, i0:i1 + 1]
+        np.maximum(sub_z, np.where(inside, z, -np.inf), out=sub_z)
+    # Tolérance adaptative : là où la profondeur varie fort (faces vues par la tranche, contours),
+    # on évite de cacher une arête par la surface même qui la porte.
+    zf = np.where(np.isfinite(zbuf), zbuf, np.nan)
+    pad = np.pad(zf, 1, constant_values=np.nan)
+    stack = np.stack([pad[1 + dy:1 + dy + ny, 1 + dx:1 + dx + nx] for dy in (-1, 0, 1) for dx in (-1, 0, 1)])
+    with np.errstate(all="ignore"):
+        rng = np.nanmax(stack, axis=0) - np.nanmin(stack, axis=0)
+    tolmap = 2.5 * pix + np.nan_to_num(rng, nan=0.0)
+    for k in range(len(S)):
+        ax_, ay_, bx_, by_ = sx[k, 0], sy[k, 0], sx[k, 1], sy[k, 1]
+        L = math.hypot(bx_ - ax_, by_ - ay_)
+        if L < 1e-12:
+            continue
+        n = max(2, int(L / pix * 1.5) + 1)
+        tt = np.linspace(0.0, 1.0, n)
+        px, py = ax_ + (bx_ - ax_) * tt, ay_ + (by_ - ay_) * tt
+        pz = sz[k, 0] + (sz[k, 1] - sz[k, 0]) * tt
+        ix = np.clip(np.rint((px - x0) / pix).astype(int), 0, nx - 1)
+        iy = np.clip(np.rint((py - y0) / pix).astype(int), 0, ny - 1)
+        ok = pz >= zbuf[iy, ix] - tolmap[iy, ix]
+        start = 0
+        for m in range(1, n + 1):
+            if m == n or ok[m] != ok[start]:
+                a_t = tt[start] if start == 0 else (tt[start - 1] + tt[start]) / 2
+                b_t = tt[m - 1] if m == n else (tt[m - 1] + tt[m]) / 2
+                piece = (ax_ + (bx_ - ax_) * a_t, ay_ + (by_ - ay_) * a_t,
+                         ax_ + (bx_ - ax_) * b_t, ay_ + (by_ - ay_) * b_t)
+                (vis if ok[start] else hid).append(piece)
+                start = m
+    return {"vis": merge_pieces(vis, pix), "hid": merge_pieces(hid, pix), "bbox": bbox}
+
+
+def merge_pieces(pieces, tol):
+    """Fusionne les morceaux de traits alignés et jointifs (pointillés réguliers, PDF plus léger)."""
+    lines = {}
+    for ax, ay, bx, by in pieces:
+        dx, dy = bx - ax, by - ay
+        L = math.hypot(dx, dy)
+        if L < 1e-12:
+            continue
+        ux, uy = dx / L, dy / L
+        if ux < -1e-9 or (abs(ux) <= 1e-9 and uy < 0):
+            ux, uy = -ux, -uy
+        off = ax * uy - ay * ux
+        key = (round(math.atan2(uy, ux), 4), round(off / max(tol, 1e-12)))
+        t0, t1 = sorted((ax * ux + ay * uy, bx * ux + by * uy))
+        lines.setdefault(key, (ux, uy, off, []))[3].append((t0, t1))
+    out = []
+    for ux, uy, off, iv in lines.values():
+        iv.sort()
+        cur = list(iv[0])
+        for t0, t1 in iv[1:] + [(float("inf"), float("inf"))]:
+            if t0 <= cur[1] + tol:
+                cur[1] = max(cur[1], t1)
+            else:
+                # point de la droite : p = t*u + off*n, avec n = (uy, -ux)
+                out.append((cur[0] * ux + off * uy, cur[0] * uy - off * ux,
+                            cur[1] * ux + off * uy, cur[1] * uy - off * ux))
+                cur = [t0, t1]
+    return out
+
+
+def mm_text(p, x, y, txt, size, align=Qt.AlignLeft | Qt.AlignBaseline, bold=False, angle=0.0):
+    """Texte de hauteur `size` mm en (x, y) mm (le peintre est en millimètres)."""
+    p.save()
+    p.translate(x, y)
+    if angle:
+        p.rotate(angle)
+    p.scale(0.1, 0.1)
+    f = QFont("Arial")
+    f.setPixelSize(max(1, int(round(size * 10 / 0.72))))
+    f.setBold(bold)
+    p.setFont(f)
+    fm = p.fontMetrics()
+    w = fm.horizontalAdvance(txt)
+    dx = -w / 2 if align & Qt.AlignHCenter else (-w if align & Qt.AlignRight else 0)
+    dy = fm.ascent() / 2 - fm.descent() / 2 if align & Qt.AlignVCenter else 0
+    p.drawText(QPointF(dx, dy), txt)
+    p.restore()
+
+
+def mm_dim(p, a, b, off, value, ext_dir):
+    """Cote linéaire entre a et b (mm papier), ligne de cote décalée de `off` selon ext_dir."""
+    ax, ay = a
+    bx, by = b
+    ex, ey = ext_dir
+    A = (ax + ex * off, ay + ey * off)
+    B = (bx + ex * off, by + ey * off)
+    p.setPen(QPen(QColor(0, 0, 0), 0.18))
+    for (px_, py_), (qx, qy) in ((a, A), (b, B)):
+        p.drawLine(QPointF(px_ + ex * 1.0, py_ + ey * 1.0), QPointF(qx + ex * 2.0, qy + ey * 2.0))
+    p.drawLine(QPointF(*A), QPointF(*B))
+    L = math.hypot(B[0] - A[0], B[1] - A[1])
+    if L < 1e-6:
+        return
+    ux, uy = (B[0] - A[0]) / L, (B[1] - A[1]) / L
+    p.setBrush(QColor(0, 0, 0))
+    p.setPen(Qt.NoPen)
+    for (tx_, ty_), sgn in ((A, 1), (B, -1)):
+        vx, vy, s_, w_ = ux * sgn, uy * sgn, 3.0, 0.9
+        p.drawPolygon(QPolygonF([QPointF(tx_, ty_),
+                                 QPointF(tx_ + vx * s_ - vy * w_, ty_ + vy * s_ + vx * w_),
+                                 QPointF(tx_ + vx * s_ + vy * w_, ty_ + vy * s_ - vx * w_)]))
+    p.setBrush(Qt.NoBrush)
+    p.setPen(QPen(QColor(0, 0, 0), 0.18))
+    ang = math.degrees(math.atan2(uy, ux))
+    if ang > 90.001 or ang < -90.001:
+        ang += 180
+    mx, my = (A[0] + B[0]) / 2, (A[1] + B[1]) / 2
+    mm_text(p, mx + ex * 1.2, my + ey * 1.2, fmt_len(value), 3.5, Qt.AlignHCenter, angle=ang)
+
+
+def plan_layout(views, sheet, scale_label, show_iso):
+    """Calcule l'échelle et la position des vues (projection européenne)."""
+    W, H = SHEETS[sheet]
+    m, cart_h, gap = 10.0, 34.0, 22.0
+    area = (m + 5, m + 5, W - 2 * m - 10, H - 2 * m - cart_h - 10)
+    bb = {k: v["bbox"] for k, v in views.items() if v["bbox"]}
+    if "front" not in bb:
+        return None
+    fw, fh = bb["front"][2] - bb["front"][0], bb["front"][3] - bb["front"][1]
+    tw, th = bb["top"][2] - bb["top"][0], bb["top"][3] - bb["top"][1]
+    lw, lh = bb["left"][2] - bb["left"][0], bb["left"][3] - bb["left"][1]
+    need_w = max(fw, tw) + lw
+    need_h = max(fh, lh) + th
+    fit = min((area[2] - 2 * gap) / max(need_w, 1e-9), (area[3] - 2 * gap) / max(need_h, 1e-9))
+    if scale_label == "Auto":
+        cands = [sc for sc in SCALES if sc[1] <= fit]
+        label, k = cands[0] if cands else SCALES[-1]
+    else:
+        label, k = next(sc for sc in SCALES if sc[0] == scale_label)
+    bw = max(fw, tw) * k + gap + lw * k
+    bh = max(fh, lh) * k + gap + th * k
+    ox = area[0] + gap * 0.6 + max(0.0, (area[2] - gap - bw) / 2) * 0.5
+    oy = area[1] + gap * 0.6 + max(0.0, (area[3] - gap - bh) / 2) * 0.5
+    place = {"front": (ox, oy), "left": (ox + max(fw, tw) * k + gap, oy),
+             "top": (ox, oy + max(fh, lh) * k + gap)}
+    out = {"k": k, "label": label, "W": W, "H": H, "m": m, "cart_h": cart_h, "place": place, "fit": fit}
+    if show_iso and "iso" in bb:
+        ix0 = place["left"][0]
+        iy0 = place["top"][1]
+        cw = area[0] + area[2] - ix0
+        ch = area[1] + area[3] - iy0
+        iw, ih = bb["iso"][2] - bb["iso"][0], bb["iso"][3] - bb["iso"][1]
+        if cw > 25 and ch > 25:
+            ki = min(cw / max(iw, 1e-9), ch / max(ih, 1e-9)) * 0.85
+            out["iso"] = (ix0 + (cw - iw * ki) / 2, iy0 + (ch - ih * ki) / 2, ki)
+    return out
+
+
+def draw_sheet(p, views, opts):
+    """Dessine la feuille complète, peintre en millimètres."""
+    lay = plan_layout(views, opts["sheet"], opts["scale"], opts["iso"])
+    W, H = SHEETS[opts["sheet"]]
+    p.fillRect(QRectF(0, 0, W, H), QColor(255, 255, 255))
+    m = 10.0
+    black = QColor(0, 0, 0)
+    p.setPen(QPen(black, 0.7))
+    p.drawRect(QRectF(m, m, W - 2 * m, H - 2 * m))
+    if lay is None:
+        mm_text(p, W / 2, H / 2, "Aucun objet à mettre en plan", 6, Qt.AlignHCenter)
+        return None
+    k = lay["k"]
+    vis_pen = QPen(black, 0.5)
+    vis_pen.setCapStyle(Qt.RoundCap)
+    hid_pen = QPen(black, 0.25)
+    hid_pen.setDashPattern([12.0, 6.0])
+
+    def draw_view(key, ox, oy, kk, hidden):
+        v = views[key]
+        x0, y0, x1, y1 = v["bbox"]
+        if hidden:
+            p.setPen(hid_pen)
+            for ax, ay, bx, by in v["hid"]:
+                p.drawLine(QPointF(ox + (ax - x0) * kk, oy + (y1 - ay) * kk),
+                           QPointF(ox + (bx - x0) * kk, oy + (y1 - by) * kk))
+        p.setPen(vis_pen)
+        for ax, ay, bx, by in v["vis"]:
+            p.drawLine(QPointF(ox + (ax - x0) * kk, oy + (y1 - ay) * kk),
+                       QPointF(ox + (bx - x0) * kk, oy + (y1 - by) * kk))
+        return ox, oy, ox + (x1 - x0) * kk, oy + (y1 - y0) * kk
+
+    rects = {}
+    for key in ("front", "top", "left"):
+        ox, oy = lay["place"][key]
+        rects[key] = draw_view(key, ox, oy, k, opts["hidden"])
+        r = rects[key]
+        mm_text(p, (r[0] + r[2]) / 2, r[3] + 7,
+                DRAW_VIEWS[key][2], 2.5, Qt.AlignHCenter)
+    if "iso" in lay:
+        ix, iy, ki = lay["iso"]
+        r = draw_view("iso", ix, iy, ki, False)
+        mm_text(p, (r[0] + r[2]) / 2, r[3] + 7, DRAW_VIEWS["iso"][2] + " (sans échelle)", 2.5, Qt.AlignHCenter)
+    if opts["dims"]:
+        for key, (ox, oy, ox2, oy2) in rects.items():
+            x0, y0, x1, y1 = views[key]["bbox"]
+            if key in ("front", "left"):
+                mm_dim(p, (ox, oy), (ox2, oy), 8, x1 - x0, (0, -1))
+            if key in ("front", "top"):
+                mm_dim(p, (ox, oy2), (ox, oy), 8, y1 - y0, (-1, 0))
+    # cartouche
+    cw, ch = 140.0, lay["cart_h"]
+    cx, cy = W - m - cw, H - m - ch
+    p.setPen(QPen(black, 0.5))
+    p.drawRect(QRectF(cx, cy, cw, ch))
+    rows = [cy + 12, cy + 23]
+    p.setPen(QPen(black, 0.25))
+    for yy in rows:
+        p.drawLine(QPointF(cx, yy), QPointF(cx + cw, yy))
+    p.drawLine(QPointF(cx + 70, rows[0]), QPointF(cx + 70, cy + ch))
+    p.drawLine(QPointF(cx + 105, rows[0]), QPointF(cx + 105, cy + ch))
+    mm_text(p, cx + 2, cy + 3.5, "TITRE", 1.8)
+    mm_text(p, cx + 3, cy + 9.5, opts["title"] or "Sans titre", 5, bold=True)
+    mm_text(p, cx + 2, rows[0] + 3.2, "DESSINÉ PAR", 1.8)
+    mm_text(p, cx + 3, rows[0] + 8.8, opts["author"], 3.5)
+    mm_text(p, cx + 72, rows[0] + 3.2, "DATE", 1.8)
+    mm_text(p, cx + 73, rows[0] + 8.8, opts["date"], 3.5)
+    mm_text(p, cx + 107, rows[0] + 3.2, "ÉCHELLE", 1.8)
+    mm_text(p, cx + 108, rows[0] + 8.8, lay["label"], 3.5, bold=True)
+    mm_text(p, cx + 2, rows[1] + 3.2, "LOGICIEL", 1.8)
+    mm_text(p, cx + 3, rows[1] + 8.8, APP_NAME, 3.5)
+    mm_text(p, cx + 72, rows[1] + 3.2, "FORMAT", 1.8)
+    mm_text(p, cx + 73, rows[1] + 8.8, opts["sheet"].split()[0], 3.5)
+    mm_text(p, cx + 107, rows[1] + 3.2, "PROJECTION", 1.8)
+    # symbole de projection européenne (1er dièdre) : tronc de cône vu de côté puis de face
+    sx, sy = cx + 110, rows[1] + 5.5
+    p.setPen(QPen(black, 0.25))
+    p.drawPolygon(QPolygonF([QPointF(sx, sy + 1.5), QPointF(sx + 9, sy), QPointF(sx + 9, sy + 5),
+                             QPointF(sx, sy + 3.5)]))
+    p.drawEllipse(QPointF(sx + 18, sy + 2.5), 2.5, 2.5)
+    p.drawEllipse(QPointF(sx + 18, sy + 2.5), 1.0, 1.0)
+    return lay
+
+
+class SheetPreview(QWidget):
+    def __init__(self, dlg):
+        super().__init__()
+        self.dlg = dlg
+        self.setMinimumSize(560, 400)
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), QColor(70, 76, 84))
+        W, H = SHEETS[self.dlg.opts()["sheet"]]
+        k = min((self.width() - 30) / W, (self.height() - 30) / H)
+        ox, oy = (self.width() - W * k) / 2, (self.height() - H * k) / 2
+        p.fillRect(QRectF(ox + 4, oy + 4, W * k, H * k), QColor(30, 30, 30, 120))
+        p.translate(ox, oy)
+        p.scale(k, k)
+        draw_sheet(p, self.dlg.views(), self.dlg.opts())
+        p.end()
+
+
+class PlanDialog(QDialog):
+    """Mise en plan : vues normalisées, cotes d'encombrement, cartouche, export PDF et impression."""
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.setWindowTitle("Mise en plan — " + APP_NAME)
+        self.resize(1150, 720)
+        self._views = None
+        form = QFormLayout()
+        self.sheet = QComboBox()
+        self.sheet.addItems(list(SHEETS))
+        self.scale = QComboBox()
+        self.scale.addItems(["Auto"] + [s for s, _ in SCALES])
+        self.hidden = QCheckBox("Arêtes cachées (pointillés)")
+        self.hidden.setChecked(True)
+        self.iso = QCheckBox("Perspective isométrique")
+        self.iso.setChecked(True)
+        self.dims = QCheckBox("Cotes d'encombrement")
+        self.dims.setChecked(True)
+        name = win.doc.path.replace("\\", "/").split("/")[-1].rsplit(".", 1)[0] if win.doc.path else ""
+        self.title = QLineEdit(name)
+        self.author = QLineEdit()
+        self.date = QLineEdit(QDate.currentDate().toString("dd/MM/yyyy"))
+        form.addRow("Format :", self.sheet)
+        form.addRow("Échelle :", self.scale)
+        form.addRow(self.hidden)
+        form.addRow(self.iso)
+        form.addRow(self.dims)
+        form.addRow("Titre :", self.title)
+        form.addRow("Dessiné par :", self.author)
+        form.addRow("Date :", self.date)
+        self.info = QLabel()
+        self.info.setWordWrap(True)
+        form.addRow(self.info)
+        b_pdf = QPushButton("Exporter en PDF…")
+        b_pdf.clicked.connect(self.export_pdf)
+        b_print = QPushButton("Imprimer…")
+        b_print.clicked.connect(self.print_sheet)
+        b_print.setEnabled(HAS_PRINT)
+        b_close = QPushButton("Fermer")
+        b_close.clicked.connect(self.accept)
+        left = QVBoxLayout()
+        left.addLayout(form)
+        left.addStretch(1)
+        for b in (b_pdf, b_print, b_close):
+            left.addWidget(b)
+        lw = QWidget()
+        lw.setLayout(left)
+        lw.setFixedWidth(300)
+        self.preview = SheetPreview(self)
+        lay = QHBoxLayout(self)
+        lay.addWidget(lw)
+        lay.addWidget(self.preview, 1)
+        for wdg in (self.sheet, self.scale):
+            wdg.currentIndexChanged.connect(self.refresh)
+        for wdg in (self.hidden, self.iso, self.dims):
+            wdg.toggled.connect(self.refresh)
+        for wdg in (self.title, self.author, self.date):
+            wdg.textChanged.connect(self.refresh)
+        self.refresh()
+
+    def views(self):
+        if self._views is None:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                self._views = {k: compute_view(self.win.doc, y, pi) for k, (y, pi, _) in DRAW_VIEWS.items()}
+            finally:
+                QApplication.restoreOverrideCursor()
+        return self._views
+
+    def opts(self):
+        return {"sheet": self.sheet.currentText(), "scale": self.scale.currentText(),
+                "hidden": self.hidden.isChecked(), "iso": self.iso.isChecked(), "dims": self.dims.isChecked(),
+                "title": self.title.text(), "author": self.author.text(), "date": self.date.text()}
+
+    def refresh(self):
+        lay = plan_layout(self.views(), self.opts()["sheet"], self.opts()["scale"], self.opts()["iso"])
+        if lay is None:
+            self.info.setText("Rien à mettre en plan : dessinez d'abord un objet.")
+        else:
+            warn = ""
+            if self.opts()["scale"] != "Auto" and lay["k"] > lay["fit"] * 1.001:
+                warn = "\n⚠ Cette échelle déborde de la feuille : choisissez une échelle plus petite ou un format plus grand."
+            self.info.setText(f"Échelle utilisée : {lay['label']}{warn}")
+        self.preview.update()
+
+    def export_pdf(self):
+        if not HAS_PDF:
+            QMessageBox.warning(self, APP_NAME, "L'export PDF n'est pas disponible sur cette installation.")
+            return
+        base = self.title.text().strip() or "mise_en_plan"
+        path, _ = QFileDialog.getSaveFileName(self, "Exporter en PDF", base + ".pdf", "PDF (*.pdf)")
+        if not path:
+            return
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+        try:
+            write_pdf(path, self.views(), self.opts())
+        except Exception as ex:
+            QMessageBox.critical(self, APP_NAME, f"Échec de l'export PDF :\n{ex}")
+            return
+        self.win.log(f"Mise en plan exportée : {path}")
+        QMessageBox.information(self, APP_NAME, f"PDF enregistré :\n{path}")
+
+    def print_sheet(self):
+        W, H = SHEETS[self.opts()["sheet"]]
+        printer = QPrinter(QPrinter.HighResolution)
+        printer.setPageSize(QPageSize(QPageSize.A3 if W > 300 else QPageSize.A4))
+        printer.setPageOrientation(QPageLayout.Landscape)
+        printer.setFullPage(True)
+        dlg = QPrintDialog(printer, self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        p = QPainter(printer)
+        k = printer.resolution() / 25.4
+        p.scale(k, k)
+        draw_sheet(p, self.views(), self.opts())
+        p.end()
+        self.win.log("Mise en plan envoyée à l'imprimante.")
+
+
+def write_pdf(path, views, opts):
+    W, H = SHEETS[opts["sheet"]]
+    writer = QPdfWriter(path)
+    writer.setPageSize(QPageSize(QPageSize.A3 if W > 300 else QPageSize.A4))
+    writer.setPageOrientation(QPageLayout.Landscape)
+    writer.setPageMargins(QMarginsF(0, 0, 0, 0))
+    writer.setResolution(600)
+    writer.setTitle(opts.get("title") or "Mise en plan")
+    writer.setCreator(APP_NAME)
+    p = QPainter(writer)
+    p.setRenderHint(QPainter.Antialiasing)
+    k = 600 / 25.4
+    p.scale(k, k)
+    draw_sheet(p, views, opts)
+    p.end()
+
+
 # ================================================================ interface
 
 class CmdLine(QLineEdit):
@@ -2885,6 +3378,8 @@ class MainWindow(QMainWindow):
         f.addAction(self.act("Importer un DXF…", self.import_dxf, "Ctrl+I"))
         f.addAction(self.act("Exporter en DXF (3D)…", self.export_dxf))
         f.addAction(self.act("Exporter en STL (impression 3D)…", self.export_stl))
+        f.addSeparator()
+        f.addAction(self.act("Mise en plan / PDF / impression…", self.open_plan, "Ctrl+P"))
         f.addSeparator()
         f.addAction(self.act("Quitter", self.close))
 
@@ -3140,6 +3635,16 @@ class MainWindow(QMainWindow):
             path += ".mcad"
         self.doc.path = path
         return self.save_file()
+
+    def open_plan(self):
+        if not HAS_NP:
+            QMessageBox.warning(self, APP_NAME, "La mise en plan nécessite numpy :\n  pip install numpy")
+            return
+        if not self.doc.entities:
+            self.log("Mise en plan : le dessin est vide.")
+            return
+        PlanDialog(self).exec()
+        self.canvas.setFocus()
 
     def import_dxf(self):
         path, _ = QFileDialog.getOpenFileName(self, "Importer un DXF", "", "DXF (*.dxf)")
