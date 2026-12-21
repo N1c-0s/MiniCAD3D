@@ -883,6 +883,7 @@ class Document:
         self.undo_stack = []
         self.path = None
         self.dirty = False
+        self.plan = {}
 
     def state(self):
         return json.dumps({"layers": self.layers, "entities": self.entities})
@@ -903,7 +904,7 @@ class Document:
     def save(self, path):
         with open(path, "w", encoding="utf-8") as f:
             json.dump({"format": "MiniCAD", "version": 2, "layers": self.layers,
-                       "entities": self.entities}, f)
+                       "entities": self.entities, "plan": self.plan}, f)
         self.path, self.dirty = path, False
 
     def load(self, path):
@@ -912,6 +913,7 @@ class Document:
         self.reset()
         self.layers = d.get("layers") or self.layers
         self.entities = [normalize_entity(e) for e in d.get("entities", [])]
+        self.plan = d.get("plan") or {}
         self.path = path
 
 
@@ -2814,6 +2816,33 @@ def view_axes(yaw, pitch):
     return R, cross(D, R), D
 
 
+def view_circles(doc, R, U, D):
+    """Cercles vus ronds (centre, rayon) et axes de cylindres vus de côté, dans le repère 2D de la vue."""
+    circ3 = []
+    for e in doc.entities:
+        if e["type"] == "solid":
+            circ3 += [(ed["c"], ed["n"], ed["rho"]) for ed in solid_edges(e) if ed["kind"] == "circle"]
+        elif e["type"] == "circle":
+            circ3.append((tuple(e["c"]), tuple(e["n"]), e["r"]))
+    rounds, axes = {}, {}
+    for c3, n3, r in circ3:
+        cx, cy = dot(c3, R), dot(c3, U)
+        dn = abs(dot(n3, D))
+        if dn > 0.999:
+            rounds.setdefault((round(cx, 3), round(cy, 3)), set()).add(round(r, 6))
+        elif dn < 0.001:
+            dx, dy = dot(n3, R), dot(n3, U)
+            L = math.hypot(dx, dy)
+            dx, dy = dx / L, dy / L
+            if dx < -1e-9 or (abs(dx) <= 1e-9 and dy < 0):
+                dx, dy = -dx, -dy
+            off, t = cx * dy - cy * dx, cx * dx + cy * dy
+            key = (round(math.atan2(dy, dx), 3), round(off, 3))
+            a = axes.setdefault(key, [dx, dy, off, t, t, r])
+            a[3], a[4], a[5] = min(a[3], t), max(a[4], t), max(a[5], r)
+    return [(x, y, r) for (x, y), rs in rounds.items() for r in sorted(rs)], [tuple(a) for a in axes.values()]
+
+
 def compute_view(doc, yaw, pitch, res=1400):
     """Arêtes d'une vue en projection orthogonale, séparées en vues / cachées (lignes 2D, unités du modèle)."""
     R, U, D = view_axes(yaw, pitch)
@@ -2839,8 +2868,9 @@ def compute_view(doc, yaw, pitch, res=1400):
         elif t in ("line", "pline", "circle"):
             for pl in entity_wire(e):
                 segs += list(zip(pl, pl[1:]))
+    circles, axes = view_circles(doc, R, U, D)
     if not segs:
-        return {"vis": [], "hid": [], "bbox": None}
+        return {"vis": [], "hid": [], "bbox": None, "circles": [], "axes": []}
     Rn, Un, Dn = np.array(R), np.array(U), np.array(D)
     S = np.array(segs, dtype=float)                       # (n, 2, 3)
     pts = S.reshape(-1, 3)
@@ -2854,7 +2884,7 @@ def compute_view(doc, yaw, pitch, res=1400):
     sx, sy, sz = S @ Rn, S @ Un, S @ Dn                   # (n, 2)
     if not tris:
         vis = [(sx[k, 0], sy[k, 0], sx[k, 1], sy[k, 1]) for k in range(len(S))]
-        return {"vis": vis, "hid": hid, "bbox": bbox}
+        return {"vis": vis, "hid": hid, "bbox": bbox, "circles": circles, "axes": axes}
     pix = max(x1 - x0, y1 - y0, 1e-9) / res
     nx, ny = int((x1 - x0) / pix) + 3, int((y1 - y0) / pix) + 3
     zbuf = np.full((ny, nx), -np.inf)
@@ -2884,7 +2914,9 @@ def compute_view(doc, yaw, pitch, res=1400):
     zf = np.where(np.isfinite(zbuf), zbuf, np.nan)
     pad = np.pad(zf, 1, constant_values=np.nan)
     stack = np.stack([pad[1 + dy:1 + dy + ny, 1 + dx:1 + dx + nx] for dy in (-1, 0, 1) for dx in (-1, 0, 1)])
-    with np.errstate(all="ignore"):
+    import warnings
+    with warnings.catch_warnings(), np.errstate(all="ignore"):
+        warnings.simplefilter("ignore", RuntimeWarning)
         rng = np.nanmax(stack, axis=0) - np.nanmin(stack, axis=0)
     tolmap = 2.5 * pix + np.nan_to_num(rng, nan=0.0)
     for k in range(len(S)):
@@ -2908,7 +2940,8 @@ def compute_view(doc, yaw, pitch, res=1400):
                          ax_ + (bx_ - ax_) * b_t, ay_ + (by_ - ay_) * b_t)
                 (vis if ok[start] else hid).append(piece)
                 start = m
-    return {"vis": merge_pieces(vis, pix), "hid": merge_pieces(hid, pix), "bbox": bbox}
+    return {"vis": merge_pieces(vis, pix), "hid": merge_pieces(hid, pix), "bbox": bbox,
+            "circles": circles, "axes": axes}
 
 
 def merge_pieces(pieces, tol):
@@ -2991,6 +3024,110 @@ def mm_dim(p, a, b, off, value, ext_dir):
     mm_text(p, mx + ex * 1.2, my + ey * 1.2, fmt_len(value), 3.5, Qt.AlignHCenter, angle=ang)
 
 
+def mm_arrow(p, tip, frm, size=3.0):
+    """Flèche pleine dont la pointe est en `tip`, orientée depuis `frm`."""
+    dx, dy = tip[0] - frm[0], tip[1] - frm[1]
+    L = math.hypot(dx, dy)
+    if L < 1e-9:
+        return
+    ux, uy = dx / L, dy / L
+    w = size * 0.3
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(0, 0, 0))
+    p.drawPolygon(QPolygonF([QPointF(*tip), QPointF(tip[0] - ux * size - uy * w, tip[1] - uy * size + ux * w),
+                             QPointF(tip[0] - ux * size + uy * w, tip[1] - uy * size - ux * w)]))
+    p.setBrush(Qt.NoBrush)
+
+
+def text_angle(A, B):
+    ang = math.degrees(math.atan2(B[1] - A[1], B[0] - A[0]))
+    if ang > 90.001 or ang < -90.001:
+        ang += 180
+    return ang
+
+
+def lin_orient(p1, p2, pos):
+    """Sens d'une cote linéaire selon l'endroit où on la place (comme COTLIN d'AutoCAD)."""
+    out_y = pos[1] < min(p1[1], p2[1]) or pos[1] > max(p1[1], p2[1])
+    out_x = pos[0] < min(p1[0], p2[0]) or pos[0] > max(p1[0], p2[0])
+    if out_y and not out_x:
+        return "h"
+    if out_x and not out_y:
+        return "v"
+    return "h" if abs(p2[0] - p1[0]) >= abs(p2[1] - p1[1]) else "v"
+
+
+def lin_value(d):
+    p1, p2 = d["p1"], d["p2"]
+    if d["o"] == "h":
+        return abs(p2[0] - p1[0])
+    if d["o"] == "v":
+        return abs(p2[1] - p1[1])
+    return math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+
+
+def lin_paper(P1, P2, POS, o):
+    """Pieds de la ligne de cote (papier) pour une cote h / v / a."""
+    if o == "h":
+        return (P1[0], POS[1]), (P2[0], POS[1])
+    if o == "v":
+        return (POS[0], P1[1]), (POS[0], P2[1])
+    dx, dy = P2[0] - P1[0], P2[1] - P1[1]
+    L = math.hypot(dx, dy) or 1e-9
+    nx, ny = -dy / L, dx / L
+    dd = (POS[0] - P1[0]) * nx + (POS[1] - P1[1]) * ny
+    return (P1[0] + nx * dd, P1[1] + ny * dd), (P2[0] + nx * dd, P2[1] + ny * dd)
+
+
+def draw_lin_dim(p, P1, P2, POS, o, value):
+    A, B = lin_paper(P1, P2, POS, o)
+    thin = QPen(QColor(0, 0, 0), 0.18)
+    p.setPen(thin)
+    for Pt, F in ((P1, A), (P2, B)):
+        dx, dy = F[0] - Pt[0], F[1] - Pt[1]
+        L = math.hypot(dx, dy)
+        if L > 1.0:
+            ux, uy = dx / L, dy / L
+            p.drawLine(QPointF(Pt[0] + ux * 1.0, Pt[1] + uy * 1.0), QPointF(F[0] + ux * 2.0, F[1] + uy * 2.0))
+    p.drawLine(QPointF(*A), QPointF(*B))
+    mid = ((A[0] + B[0]) / 2, (A[1] + B[1]) / 2)
+    mm_arrow(p, A, mid)
+    mm_arrow(p, B, mid)
+    p.setPen(thin)
+    ang = text_angle(A, B)
+    nx, ny = math.sin(math.radians(ang)), -math.cos(math.radians(ang))
+    mm_text(p, mid[0] + nx * 1.2, mid[1] + ny * 1.2, fmt_len(value), 3.5, Qt.AlignHCenter, angle=ang)
+
+
+def dia_paper(C, r, AT):
+    dx, dy = AT[0] - C[0], AT[1] - C[1]
+    L = math.hypot(dx, dy) or 1e-9
+    ux, uy = dx / L, dy / L
+    return (C[0] - ux * r, C[1] - uy * r), (C[0] + ux * r, C[1] + uy * r), max(L, r)
+
+
+def draw_dia_dim(p, C, r, AT, value):
+    A, B, L = dia_paper(C, r, AT)
+    ux, uy = (B[0] - A[0]) / (2 * r), (B[1] - A[1]) / (2 * r)
+    END = (C[0] + ux * max(L, r + 4), C[1] + uy * max(L, r + 4))
+    p.setPen(QPen(QColor(0, 0, 0), 0.18))
+    p.drawLine(QPointF(*A), QPointF(*END))
+    mm_arrow(p, A, C)
+    mm_arrow(p, B, C)
+    side = 1 if ux >= 0 else -1
+    txt = "Ø" + fmt_len(value)
+    sh = 3.0 + 2.1 * len(txt)
+    p.setPen(QPen(QColor(0, 0, 0), 0.18))
+    p.drawLine(QPointF(*END), QPointF(END[0] + side * sh, END[1]))
+    mm_text(p, END[0] + side * sh / 2, END[1] - 1.2, txt, 3.5, Qt.AlignHCenter)
+
+
+def axis_pen():
+    pen = QPen(QColor(0, 0, 0), 0.18)
+    pen.setDashPattern([44.0, 8.0, 3.0, 8.0])
+    return pen
+
+
 def plan_layout(views, sheet, scale_label, show_iso):
     """Calcule l'échelle et la position des vues (projection européenne)."""
     W, H = SHEETS[sheet]
@@ -3065,13 +3202,16 @@ def draw_sheet(p, views, opts):
     for key in ("front", "top", "left"):
         ox, oy = lay["place"][key]
         rects[key] = draw_view(key, ox, oy, k, opts["hidden"])
+        if opts.get("axes", True):
+            draw_center_lines(p, views[key], ox, oy, k)
         r = rects[key]
-        mm_text(p, (r[0] + r[2]) / 2, r[3] + 7,
-                DRAW_VIEWS[key][2], 2.5, Qt.AlignHCenter)
+        if opts.get("labels", True):
+            mm_text(p, (r[0] + r[2]) / 2, r[3] + 7, DRAW_VIEWS[key][2], 2.5, Qt.AlignHCenter)
     if "iso" in lay:
         ix, iy, ki = lay["iso"]
         r = draw_view("iso", ix, iy, ki, False)
-        mm_text(p, (r[0] + r[2]) / 2, r[3] + 7, DRAW_VIEWS["iso"][2] + " (sans échelle)", 2.5, Qt.AlignHCenter)
+        if opts.get("labels", True):
+            mm_text(p, (r[0] + r[2]) / 2, r[3] + 7, DRAW_VIEWS["iso"][2] + " (sans échelle)", 2.5, Qt.AlignHCenter)
     if opts["dims"]:
         for key, (ox, oy, ox2, oy2) in rects.items():
             x0, y0, x1, y1 = views[key]["bbox"]
@@ -3079,6 +3219,8 @@ def draw_sheet(p, views, opts):
                 mm_dim(p, (ox, oy), (ox2, oy), 8, x1 - x0, (0, -1))
             if key in ("front", "top"):
                 mm_dim(p, (ox, oy2), (ox, oy), 8, y1 - y0, (-1, 0))
+    for d in opts.get("dim_list", []) + ([opts["temp"]] if opts.get("temp") else []):
+        draw_detail_dim(p, views, lay, d)
     # cartouche
     cw, ch = 140.0, lay["cart_h"]
     cx, cy = W - m - cw, H - m - ch
@@ -3113,11 +3255,78 @@ def draw_sheet(p, views, opts):
     return lay
 
 
+def view_to_paper(views, lay, key):
+    """Fonctions de passage modèle 2D ↔ papier pour une vue (face, dessus, gauche)."""
+    x0, y0, x1, y1 = views[key]["bbox"]
+    ox, oy = lay["place"][key]
+    k = lay["k"]
+    return (lambda P: (ox + (P[0] - x0) * k, oy + (y1 - P[1]) * k),
+            lambda Q: (x0 + (Q[0] - ox) / k, y1 - (Q[1] - oy) / k))
+
+
+def draw_center_lines(p, v, ox, oy, k):
+    x0, y0, x1, y1 = v["bbox"]
+
+    def tp(x, y):
+        return QPointF(ox + (x - x0) * k, oy + (y1 - y) * k)
+    p.setPen(axis_pen())
+    ext = 3.0 / k
+    biggest = {}
+    for cx, cy, r in v["circles"]:
+        biggest[(cx, cy)] = max(biggest.get((cx, cy), 0.0), r)
+    for (cx, cy), r in biggest.items():
+        e = r + ext
+        p.drawLine(tp(cx - e, cy), tp(cx + e, cy))
+        p.drawLine(tp(cx, cy - e), tp(cx, cy + e))
+    for dx, dy, off, t0, t1, r in v["axes"]:
+        a, b = t0 - ext, t1 + ext
+        p.drawLine(tp(a * dx + off * dy, a * dy - off * dx), tp(b * dx + off * dy, b * dy - off * dx))
+
+
+def draw_detail_dim(p, views, lay, d):
+    if d.get("v") not in lay["place"] or not views[d["v"]]["bbox"]:
+        return
+    to_p, _ = view_to_paper(views, lay, d["v"])
+    if d["t"] == "lin":
+        draw_lin_dim(p, to_p(d["p1"]), to_p(d["p2"]), to_p(d["pos"]), d["o"], lin_value(d))
+    elif d["t"] == "dia":
+        C = to_p(d["c"])
+        draw_dia_dim(p, C, d["r"] * lay["k"], to_p(d["at"]), 2 * d["r"])
+
+
+def dim_distance(views, lay, d, Q):
+    """Distance (mm papier) entre un clic et une cote, pour la supprimer."""
+    if d.get("v") not in lay["place"]:
+        return 1e9
+    to_p, _ = view_to_paper(views, lay, d["v"])
+    q = QPointF(*Q)
+    if d["t"] == "lin":
+        A, B = lin_paper(to_p(d["p1"]), to_p(d["p2"]), to_p(d["pos"]), d["o"])
+    else:
+        A, B, L = dia_paper(to_p(d["c"]), d["r"] * lay["k"], to_p(d["at"]))
+    return seg_dist2d(q, QPointF(*A), QPointF(*B))
+
+
 class SheetPreview(QWidget):
     def __init__(self, dlg):
         super().__init__()
         self.dlg = dlg
         self.setMinimumSize(560, 400)
+        self.setMouseTracking(True)
+        self.tf = (0.0, 0.0, 1.0)
+
+    def to_paper(self, pos):
+        ox, oy, k = self.tf
+        return ((pos.x() - ox) / k, (pos.y() - oy) / k)
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.LeftButton:
+            self.dlg.sheet_click(self.to_paper(ev.position()))
+        elif ev.button() == Qt.RightButton:
+            self.dlg.cancel_dim()
+
+    def mouseMoveEvent(self, ev):
+        self.dlg.sheet_move(self.to_paper(ev.position()))
 
     def paintEvent(self, ev):
         p = QPainter(self)
@@ -3126,10 +3335,15 @@ class SheetPreview(QWidget):
         W, H = SHEETS[self.dlg.opts()["sheet"]]
         k = min((self.width() - 30) / W, (self.height() - 30) / H)
         ox, oy = (self.width() - W * k) / 2, (self.height() - H * k) / 2
+        self.tf = (ox, oy, k)
         p.fillRect(QRectF(ox + 4, oy + 4, W * k, H * k), QColor(30, 30, 30, 120))
         p.translate(ox, oy)
         p.scale(k, k)
-        draw_sheet(p, self.dlg.views(), self.dlg.opts())
+        draw_sheet(p, self.dlg.views(), self.dlg.opts(temp=True))
+        snap = self.dlg.snap_mark
+        if snap is not None:
+            p.setPen(QPen(QColor(0, 160, 60), 0.4))
+            p.drawRect(QRectF(snap[0] - 1.5, snap[1] - 1.5, 3.0, 3.0))
         p.end()
 
 
@@ -3153,6 +3367,13 @@ class PlanDialog(QDialog):
         self.iso.setChecked(True)
         self.dims = QCheckBox("Cotes d'encombrement")
         self.dims.setChecked(True)
+        self.axes = QCheckBox("Traits d'axe")
+        self.axes.setChecked(True)
+        self.labels = QCheckBox("Noms des vues")
+        self.labels.setChecked(True)
+        saved = dict(win.doc.plan.get("opts", {}))
+        self.dim_list = [dict(d) for d in win.doc.plan.get("dims", [])]
+        self.mode, self.pending, self.temp, self.snap_mark = None, [], None, None
         name = win.doc.path.replace("\\", "/").split("/")[-1].rsplit(".", 1)[0] if win.doc.path else ""
         self.title = QLineEdit(name)
         self.author = QLineEdit()
@@ -3162,12 +3383,38 @@ class PlanDialog(QDialog):
         form.addRow(self.hidden)
         form.addRow(self.iso)
         form.addRow(self.dims)
+        form.addRow(self.axes)
+        form.addRow(self.labels)
         form.addRow("Titre :", self.title)
         form.addRow("Dessiné par :", self.author)
         form.addRow("Date :", self.date)
         self.info = QLabel()
         self.info.setWordWrap(True)
         form.addRow(self.info)
+        if saved:
+            self.sheet.setCurrentText(saved.get("sheet", self.sheet.currentText()))
+            self.scale.setCurrentText(saved.get("scale", "Auto"))
+            for box, key in ((self.hidden, "hidden"), (self.iso, "iso"), (self.dims, "dims"), (self.axes, "axes"),
+                             (self.labels, "labels")):
+                box.setChecked(saved.get(key, box.isChecked()))
+            self.title.setText(saved.get("title", self.title.text()))
+            self.author.setText(saved.get("author", ""))
+        dim_box = QVBoxLayout()
+        dim_box.addWidget(QLabel("<b>Cotes de détail</b>"))
+        self.mode_btns = {}
+        for key, label in (("lin", "Cote linéaire"), ("dia", "Cote de diamètre"), ("del", "Supprimer une cote")):
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.clicked.connect(lambda on, k=key: self.set_mode(k if on else None))
+            self.mode_btns[key] = b
+            dim_box.addWidget(b)
+        b_clear = QPushButton("Effacer toutes les cotes")
+        b_clear.clicked.connect(self.clear_dims)
+        dim_box.addWidget(b_clear)
+        self.help = QLabel()
+        self.help.setWordWrap(True)
+        self.help.setStyleSheet("color: #7fb3e6;")
+        dim_box.addWidget(self.help)
         b_pdf = QPushButton("Exporter en PDF…")
         b_pdf.clicked.connect(self.export_pdf)
         b_print = QPushButton("Imprimer…")
@@ -3177,6 +3424,7 @@ class PlanDialog(QDialog):
         b_close.clicked.connect(self.accept)
         left = QVBoxLayout()
         left.addLayout(form)
+        left.addLayout(dim_box)
         left.addStretch(1)
         for b in (b_pdf, b_print, b_close):
             left.addWidget(b)
@@ -3189,7 +3437,7 @@ class PlanDialog(QDialog):
         lay.addWidget(self.preview, 1)
         for wdg in (self.sheet, self.scale):
             wdg.currentIndexChanged.connect(self.refresh)
-        for wdg in (self.hidden, self.iso, self.dims):
+        for wdg in (self.hidden, self.iso, self.dims, self.axes, self.labels):
             wdg.toggled.connect(self.refresh)
         for wdg in (self.title, self.author, self.date):
             wdg.textChanged.connect(self.refresh)
@@ -3204,10 +3452,160 @@ class PlanDialog(QDialog):
                 QApplication.restoreOverrideCursor()
         return self._views
 
-    def opts(self):
-        return {"sheet": self.sheet.currentText(), "scale": self.scale.currentText(),
-                "hidden": self.hidden.isChecked(), "iso": self.iso.isChecked(), "dims": self.dims.isChecked(),
-                "title": self.title.text(), "author": self.author.text(), "date": self.date.text()}
+    def opts(self, temp=False):
+        o = {"sheet": self.sheet.currentText(), "scale": self.scale.currentText(),
+             "hidden": self.hidden.isChecked(), "iso": self.iso.isChecked(), "dims": self.dims.isChecked(),
+             "axes": self.axes.isChecked(), "labels": self.labels.isChecked(), "title": self.title.text(), "author": self.author.text(),
+             "date": self.date.text(), "dim_list": self.dim_list}
+        if temp and self.temp:
+            o["temp"] = self.temp
+        return o
+
+    def layout_now(self):
+        o = self.opts()
+        return plan_layout(self.views(), o["sheet"], o["scale"], o["iso"])
+
+    def save_plan(self):
+        o = self.opts()
+        keep = {k: o[k] for k in ("sheet", "scale", "hidden", "iso", "dims", "axes", "labels", "title", "author")}
+        self.win.doc.plan = {"opts": keep, "dims": self.dim_list}
+        self.win.doc.dirty = True
+        self.win.update_title()
+
+    def done(self, r):
+        self.save_plan()
+        super().done(r)
+
+    # ---- cotes de détail
+    HELP = {"lin": "Cliquez le 1er point puis le 2e (accrochage aux extrémités et aux centres), "
+                   "puis l'emplacement de la cote. Clic droit : annuler.",
+            "dia": "Cliquez un cercle (dans une vue où il apparaît rond), puis l'emplacement du texte.",
+            "del": "Cliquez une cote pour la supprimer."}
+
+    def set_mode(self, mode):
+        self.mode, self.pending, self.temp = mode, [], None
+        for k, b in self.mode_btns.items():
+            b.setChecked(k == mode)
+        self.help.setText(self.HELP.get(mode, ""))
+        self.preview.update()
+
+    def cancel_dim(self):
+        self.pending, self.temp = [], None
+        self.preview.update()
+
+    def clear_dims(self):
+        if self.dim_list and QMessageBox.question(self, APP_NAME, "Effacer toutes les cotes de détail ?") \
+                == QMessageBox.Yes:
+            self.dim_list = []
+            self.cancel_dim()
+            self.save_plan()
+
+    def view_at(self, lay, Q, margin=0.0):
+        for key in ("front", "top", "left"):
+            v = self.views()[key]
+            if not v["bbox"]:
+                continue
+            ox, oy = lay["place"][key]
+            x0, y0, x1, y1 = v["bbox"]
+            w, h = (x1 - x0) * lay["k"], (y1 - y0) * lay["k"]
+            if ox - margin <= Q[0] <= ox + w + margin and oy - margin <= Q[1] <= oy + h + margin:
+                return key
+        return None
+
+    def snap(self, lay, key, Q):
+        """Point accroché (coordonnées modèle de la vue) le plus proche de Q, à 3 mm près."""
+        v = self.views()[key]
+        to_p, to_m = view_to_paper(self.views(), lay, key)
+        cands = [(x, y) for x, y, _ in v["circles"]]
+        for ax, ay, bx, by in v["vis"] + v["hid"]:
+            cands += [(ax, ay), (bx, by)]
+        best, bd = None, 3.0
+        for c in cands:
+            P = to_p(c)
+            dd = math.hypot(P[0] - Q[0], P[1] - Q[1])
+            if dd < bd:
+                best, bd = c, dd
+        return best
+
+    def sheet_move(self, Q):
+        lay = self.layout_now()
+        self.snap_mark = None
+        if lay is None or self.mode is None:
+            return
+        if self.mode == "lin":
+            key = self.pending[0][0] if self.pending else self.view_at(lay, Q, 4.0)
+            if key and len(self.pending) < 2:
+                s = self.snap(lay, key, Q)
+                if s is not None:
+                    self.snap_mark = view_to_paper(self.views(), lay, key)[0](s)
+            if len(self.pending) == 2:
+                key, p1 = self.pending[0]
+                _, p2 = self.pending[1]
+                pos = view_to_paper(self.views(), lay, key)[1](Q)
+                self.temp = {"t": "lin", "v": key, "p1": p1, "p2": p2, "pos": list(pos),
+                             "o": lin_orient(p1, p2, pos)}
+        elif self.mode == "dia" and self.pending:
+            key, c, r = self.pending[0]
+            at = view_to_paper(self.views(), lay, key)[1](Q)
+            self.temp = {"t": "dia", "v": key, "c": c, "r": r, "at": list(at)}
+        self.preview.update()
+
+    def sheet_click(self, Q):
+        lay = self.layout_now()
+        if lay is None or self.mode is None:
+            return
+        views = self.views()
+        if self.mode == "del":
+            best = min(range(len(self.dim_list)), key=lambda i: dim_distance(views, lay, self.dim_list[i], Q),
+                       default=None)
+            if best is not None and dim_distance(views, lay, self.dim_list[best], Q) < 3.0:
+                del self.dim_list[best]
+                self.save_plan()
+            self.preview.update()
+            return
+        if self.mode == "lin":
+            if len(self.pending) < 2:
+                key = self.pending[0][0] if self.pending else self.view_at(lay, Q, 4.0)
+                if key is None:
+                    self.help.setText("Cliquez à l'intérieur d'une vue (face, dessus ou gauche).")
+                    return
+                s = self.snap(lay, key, Q)
+                pt = list(s) if s is not None else list(view_to_paper(views, lay, key)[1](Q))
+                if self.pending and math.hypot(pt[0] - self.pending[0][1][0], pt[1] - self.pending[0][1][1]) < 1e-9:
+                    return
+                self.pending.append((key, pt))
+                self.help.setText("Cliquez maintenant le 2e point." if len(self.pending) == 1
+                                  else "Placez la cote (au-dessus / en dessous : horizontale ; à côté : verticale).")
+            else:
+                self.sheet_move(Q)
+                self.dim_list.append(self.temp)
+                self.pending, self.temp = [], None
+                self.help.setText(self.HELP["lin"])
+                self.save_plan()
+        elif self.mode == "dia":
+            if not self.pending:
+                key = self.view_at(lay, Q, 2.0)
+                if key is None:
+                    return
+                to_p, to_m = view_to_paper(views, lay, key)
+                best, bd = None, 2.5
+                for cx, cy, r in views[key]["circles"]:
+                    C = to_p((cx, cy))
+                    dd = abs(math.hypot(Q[0] - C[0], Q[1] - C[1]) - r * lay["k"])
+                    if dd < bd:
+                        best, bd = (cx, cy, r), dd
+                if best is None:
+                    self.help.setText("Aucun cercle ici : cliquez sur le contour d'un cercle vu rond.")
+                    return
+                self.pending = [(key, [best[0], best[1]], best[2])]
+                self.help.setText("Placez maintenant le texte de la cote.")
+            else:
+                self.sheet_move(Q)
+                self.dim_list.append(self.temp)
+                self.pending, self.temp = [], None
+                self.help.setText(self.HELP["dia"])
+                self.save_plan()
+        self.preview.update()
 
     def refresh(self):
         lay = plan_layout(self.views(), self.opts()["sheet"], self.opts()["scale"], self.opts()["iso"])
