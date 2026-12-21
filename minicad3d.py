@@ -88,6 +88,8 @@ COMMANDS = {
     "U": "UNDO", "ANNULER": "UNDO", "UNDO": "UNDO",
     "ZE": "ZOOMEXT", "Z": "ZOOMEXT", "ZOOM": "ZOOMEXT",
     "ELEV": "ELEV", "EL": "ELEV", "ÉLEV": "ELEV",
+    "PT": "PRESSPULL", "PRESSERTIRER": "PRESSPULL", "APPUYERTIRER": "PRESSPULL",
+    "PRESSPULL": "PRESSPULL", "PRESSER": "PRESSPULL", "TIRER": "PRESSPULL",
     "DESSUS": "V_TOP", "HAUT": "V_TOP", "TOP": "V_TOP",
     "FACE": "V_FRONT", "AVANT": "V_FRONT", "FRONT": "V_FRONT",
     "DROITE": "V_RIGHT", "RIGHT": "V_RIGHT",
@@ -100,7 +102,7 @@ NAMES = {"LINE": "LIGNE", "PLINE": "POLYLIGNE", "RECT": "RECTANGLE", "CIRCLE": "
          "DIM": "COTE", "MOVE": "DÉPLACER", "COPY": "COPIER", "ROTATE": "ROTATION",
          "ERASE": "EFFACER", "BOX": "BOÎTE", "CYL": "CYLINDRE", "CONE": "CÔNE",
          "SPHERE": "SPHÈRE", "EXT": "EXTRUSION", "UNION": "UNION", "SUB": "SOUSTRACTION",
-         "INTER": "INTERSECTION", "ELEV": "ÉLÉVATION"}
+         "INTER": "INTERSECTION", "ELEV": "ÉLÉVATION", "PRESSPULL": "PRESSER/TIRER"}
 
 HEIGHT_PROMPT = "Hauteur (bougez la souris ou tapez une valeur) :"
 PROMPTS = {
@@ -118,6 +120,8 @@ PROMPTS = {
     "CONE": ["Centre de la base :", "Rayon :", HEIGHT_PROMPT],
     "SPHERE": ["Centre :", "Rayon :"],
     "EXT": ["Hauteur d'extrusion (souris ou valeur) :"],
+    "PRESSPULL": ["Cliquez une face plane d'un solide, ou un contour fermé :",
+                  "Distance (souris ou valeur ; négatif = enfoncer) :"],
     "ELEV": ["Nouvelle élévation Z du plan de travail (valeur ou clic sur un point) :"],
 }
 NEEDS_SEL = {"MOVE", "COPY", "ROTATE", "ERASE", "EXT", "UNION", "INTER", "SUB"}
@@ -128,6 +132,8 @@ VIEWS = {"V_TOP": (-90.0, 90.0, "Dessus"), "V_FRONT": (-90.0, 0.0, "Face"),
 
 HELP_TEXT = """DESSIN 2D : L ligne · PL polyligne · REC rectangle · C cercle · COT cote
 SOLIDES 3D : BO boîte · CY cylindre · CONE · SP sphère · EXT extrusion (d'un rectangle, polyligne fermée ou cercle)
+PT PRESSER/TIRER : cliquez une face d'un solide puis tirez (ajoute de la matière) ou enfoncez (en retire) ;
+  sur un rectangle, cercle ou polyligne fermée, PT l'extrude directement.
 BOOLÉENS : UNI union · SOUS soustraction (solides à garder, Entrée, solides à retirer, Entrée) · INT intersection
 MODIFIER : D déplacer · CP copier · RO rotation · EF effacer · U annuler
 VUES : DESSUS · FACE · DROITE · ISO (Iso SE) · ISOSO · ZE zoom étendu · OMBRE / FILAIRE · ELEV hauteur du plan de travail
@@ -543,6 +549,52 @@ def solid_triangles(e):
     return [tri for tl in solid_data(e)["ftris"] for tri, _ in tl]
 
 
+def region_triangles(e, r):
+    sd = solid_data(e)
+    return [tri for fi in sd["regions"][r]["faces"] for tri, _ in sd["ftris"][fi]]
+
+
+def boundary_edges(tris):
+    """Arêtes du contour (extérieur et trous) d'un ensemble de triangles, dans leur sens."""
+    edges = set()
+    for a, b, c in tris:
+        for p, q in ((a, b), (b, c), (c, a)):
+            edges.add((_vkey(p), _vkey(q)))
+    out = []
+    for a, b, c in tris:
+        for p, q in ((a, b), (b, c), (c, a)):
+            if (_vkey(q), _vkey(p)) not in edges:
+                out.append((p, q))
+    return out
+
+
+def prism_manifold(tris, n, o0, o1):
+    """Prisme obtenu en déplaçant les triangles d'une face de o0 à o1 le long de n."""
+    V, T, idx = [], [], {}
+
+    def vid(P):
+        k = _vkey(P)
+        i = idx.get(k)
+        if i is None:
+            i = idx[k] = len(V)
+            V.append(P)
+        return i
+    d0, d1 = mul(n, o0), mul(n, o1)
+    for a, b, c in tris:
+        A0, B0, C0 = (vid(add(P, d0)) for P in (a, b, c))
+        A1, B1, C1 = (vid(add(P, d1)) for P in (a, b, c))
+        T += [(A0, C0, B0), (A1, B1, C1)]
+    for p, q in boundary_edges(tris):
+        p0, q0, p1, q1 = vid(add(p, d0)), vid(add(q, d0)), vid(add(p, d1)), vid(add(q, d1))
+        T += [(p0, q0, q1), (p0, q1, p1)]
+    T = [t for t in T if len(set(t)) == 3]
+    m = Manifold(Mesh(vert_properties=np.array(V, dtype=np.float32),
+                      tri_verts=np.array(T, dtype=np.uint32)))
+    if m.status().name != "NoError":
+        raise ValueError(f"face non valide ({m.status().name})")
+    return m
+
+
 def to_manifold(e):
     V, T = to_indexed(e)
     m = Manifold(Mesh(vert_properties=np.array(V, dtype=np.float32),
@@ -770,6 +822,7 @@ class CanvasLogic:
         self.sub_phase = 0
         self.keep = set()
         self.profiles = []
+        self.pp = None
         self.last_point = None
         self.last_cmd = None
         self.selection = set()
@@ -924,7 +977,11 @@ class CanvasLogic:
     # ---------------------------------------------------- accrochage
     def is_height_step(self):
         return (self.tool in ("BOX", "CYL", "CONE") and self.step == 2) or \
-               (self.tool == "EXT" and not self.selecting)
+               (self.tool == "EXT" and not self.selecting) or \
+               (self.tool == "PRESSPULL" and self.step == 1)
+
+    def hover_wanted(self):
+        return self.ducs_active() or (self.tool == "PRESSPULL" and self.step == 0)
 
     def compute_cursor(self, q):
         self.snap_pt = self.snap_kind = None
@@ -968,6 +1025,8 @@ class CanvasLogic:
         return w
 
     def height_ref(self):
+        if self.tool == "PRESSPULL":
+            return self.pp["X"], self.pp["n"]
         n = self.current_plane()[2]
         if self.tool == "BOX":
             return centroid(self.vals[0]), n
@@ -1016,7 +1075,7 @@ class CanvasLogic:
                 else:
                     self.apply_height(h)
             else:
-                self.hover = self.face_under(pos) if self.ducs_active() else None
+                self.hover = self.face_under(pos) if self.hover_wanted() else None
                 self.add_point(self.compute_cursor(pos))
             return
         idx = self.pick(pos)
@@ -1043,7 +1102,7 @@ class CanvasLogic:
                 self.view_name = "Orbite"
                 self.update_view()
         self.mouse, self.mouse_in = pos, True
-        self.hover = self.face_under(pos) if (self.ducs_active() and not self.drag) else None
+        self.hover = self.face_under(pos) if (self.hover_wanted() and not self.drag) else None
         self.cursor_w = self.compute_cursor(pos)
         if self.box_start is not None:
             self.box_end = pos
@@ -1251,9 +1310,63 @@ class CanvasLogic:
             self.plane = (u, v, n, p)
         self.hover = None
 
+    def presspull_pick(self):
+        """Premier clic de PRESSER/TIRER : une face de solide ou un contour fermé."""
+        if self.hover is not None:
+            if not self.bool_ready():
+                return
+            i, r, X = self.hover
+            e = self.doc.entities[i]
+            tris = region_triangles(e, r)
+            self.pp = {"i": i, "r": r, "X": X, "tris": tris, "bnd": boundary_edges(tris),
+                       "n": tuple(solid_data(e)["regions"][r]["n"])}
+            self.hover = None
+            self.step = 1
+            self.prompt()
+            self.update()
+            return
+        idx = self.pick(self.mouse)
+        if idx is not None and is_profile(self.doc.entities[idx]):
+            self.tool, self.step, self.profiles = "EXT", 0, [idx]
+            self.prompt()
+            self.update()
+            return
+        self.win.log("Cliquez une face plane d'un solide, ou un rectangle / cercle / polyligne fermée.")
+
+    def do_presspull(self, h):
+        pp, eps = self.pp, 1e-3
+        ents = self.doc.entities
+        e = ents[pp["i"]]
+        try:
+            base = to_manifold(e)
+            if h > 0:
+                res = base + prism_manifold(pp["tris"], pp["n"], -eps, h)
+            else:
+                res = base - prism_manifold(pp["tris"], pp["n"], h, eps)
+        except Exception as ex:
+            self.win.log(f"Échec de PRESSER/TIRER : {ex}")
+            self.end_tool()
+            return
+        self.doc.snapshot()
+        if res.is_empty():
+            del ents[pp["i"]]
+            self.win.log("Le solide a été entièrement enfoncé : il est supprimé.")
+        else:
+            ne = from_manifold(res)
+            ne["layer"] = e.get("layer", "0")
+            ents[pp["i"]] = ne
+            self.win.log(f"Face {'tirée' if h > 0 else 'enfoncée'} de {fmt_len(abs(h))}.")
+        self.selection.clear()
+        self.win.changed()
+        self.end_tool()
+
     def add_point(self, p):
         p = (float(p[0]), float(p[1]), float(p[2]))
         t = self.tool
+        if t == "PRESSPULL":
+            if self.step == 0:
+                self.presspull_pick()
+            return
         if t == "ELEV":
             self.set_elev(p[2])
             return
@@ -1380,6 +1493,9 @@ class CanvasLogic:
     def apply_height(self, h):
         if abs(h) < 1e-9:
             self.win.log("La hauteur ne peut pas être nulle.")
+            return
+        if self.tool == "PRESSPULL":
+            self.do_presspull(h)
             return
         solids = self.make_solid(h)
         if self.tool == "EXT":
@@ -1588,6 +1704,7 @@ class CanvasLogic:
                     return
             p = self.parse_point(t)
             if p is not None:
+                self.hover = None
                 self.add_point(p)
                 return
         if up in COMMANDS:
@@ -1758,6 +1875,22 @@ class CanvasLogic:
         c, t = self.cursor_w, self.tool
         pen = QPen(PREVIEW_COLOR, 1, Qt.DashLine)
         wires = []
+        if self.tool == "PRESSPULL" and self.step == 1:
+            pp = self.pp
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(90, 170, 255, 60))
+            for tri in pp["tris"]:
+                p.drawPolygon(QPolygonF([self.proj(P) for P in tri]))
+            p.setBrush(Qt.NoBrush)
+            h = self.cur_height(self.mouse)
+            if h is not None and abs(h) > 1e-9:
+                d = mul(pp["n"], h)
+                for a, b in pp["bnd"]:
+                    wires.append([add(a, d), add(b, d)])
+                    wires.append([a, add(a, d)] if len(pp["bnd"]) <= 64 else [])
+                wires = [w for w in wires if w]
+            self.draw_wire(p, wires, pen)
+            return
         if self.is_height_step():
             h = self.cur_height(self.mouse)
             if h is not None and abs(h) > 1e-9:
@@ -2280,6 +2413,11 @@ class MainWindow(QMainWindow):
             a = self.cmd_act(label, cmd)
             s.addAction(a)
             tb2.addAction(a)
+        s.addSeparator()
+        tb2.addSeparator()
+        pp = self.cmd_act("Presser/Tirer", "PRESSPULL")
+        s.addAction(pp)
+        tb2.addAction(pp)
         s.addSeparator()
         tb2.addSeparator()
         for label, cmd in (("Union", "UNION"), ("Soustraction", "SUB"), ("Intersection", "INTER")):

@@ -12,6 +12,8 @@ cliquez sur « Informations complémentaires » puis « Exécuter quand même »
 
 - **Solides 3D** : BOITE, CYLINDRE, CONE, SPHERE, EXTRUSION de profils
 - **Booléens** : UNION, SOUSTRACTION, INTERSECTION
+- **PRESSER/TIRER** (`PT`) : cliquez une face et tirez-la (ajout de matière) ou enfoncez-la (retrait),
+  trous compris ; sur un contour fermé, PT l'extrude directement
 - **Dessin 2D** : ligne, polyligne, rectangle, cercle, cote
 - **Modification** : déplacer, copier, rotation, effacer, annuler
 - **Vues** : dessus, face, droite, iso SE/SO, orbite, rendu ombré ou filaire
