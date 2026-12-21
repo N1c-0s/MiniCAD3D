@@ -4,15 +4,15 @@ MiniCAD 3D - modeleur 3D pour Windows, inspiré d'AutoCAD (Python + PySide6).
 Installation sous Windows :
   1. Installez Python 3.10+ depuis python.org (cochez « Add python.exe to PATH »).
   2. Dans un terminal (touche Windows, tapez « cmd ») :
-        pip install PySide6 numpy manifold3d
-     (numpy + manifold3d servent à UNION / SOUSTRACTION / INTERSECTION)
+        pip install PySide6 numpy manifold3d ezdxf
+     (numpy + manifold3d : booléens, PRESSER/TIRER, congés ; ezdxf : import DXF)
   3. Lancez :   python minicad3d.py
      (affichage par la carte graphique via OpenGL ; en cas de problème :
       python minicad3d.py --logiciel)
 
 Créer un .exe à double-cliquer :
   pip install pyinstaller
-  pyinstaller --onefile --windowed --collect-all manifold3d --name MiniCAD3D minicad3d.py
+  pyinstaller --onefile --windowed --collect-all manifold3d --collect-all ezdxf --name MiniCAD3D minicad3d.py
   -> l'exécutable est dans le dossier « dist ».
 """
 
@@ -89,6 +89,10 @@ COMMANDS = {
     "ZE": "ZOOMEXT", "Z": "ZOOMEXT", "ZOOM": "ZOOMEXT",
     "ELEV": "ELEV", "EL": "ELEV", "ÉLEV": "ELEV",
     "PT": "PRESSPULL", "PRESSERTIRER": "PRESSPULL", "APPUYERTIRER": "PRESSPULL",
+    "RA": "FILLET", "RACCORD": "FILLET", "RACCORDARETE": "FILLET", "CONGE": "FILLET", "CONGÉ": "FILLET",
+    "FILLET": "FILLET", "FILLETEDGE": "FILLET",
+    "CH": "CHAMFER", "CHANFREIN": "CHAMFER", "CHANFREINARETE": "CHAMFER", "CHAMFER": "CHAMFER",
+    "IMPORT": "IMPORT", "IMPORTER": "IMPORT", "DXFIN": "IMPORT",
     "PRESSPULL": "PRESSPULL", "PRESSER": "PRESSPULL", "TIRER": "PRESSPULL",
     "DESSUS": "V_TOP", "HAUT": "V_TOP", "TOP": "V_TOP",
     "FACE": "V_FRONT", "AVANT": "V_FRONT", "FRONT": "V_FRONT",
@@ -102,7 +106,8 @@ NAMES = {"LINE": "LIGNE", "PLINE": "POLYLIGNE", "RECT": "RECTANGLE", "CIRCLE": "
          "DIM": "COTE", "MOVE": "DÉPLACER", "COPY": "COPIER", "ROTATE": "ROTATION",
          "ERASE": "EFFACER", "BOX": "BOÎTE", "CYL": "CYLINDRE", "CONE": "CÔNE",
          "SPHERE": "SPHÈRE", "EXT": "EXTRUSION", "UNION": "UNION", "SUB": "SOUSTRACTION",
-         "INTER": "INTERSECTION", "ELEV": "ÉLÉVATION", "PRESSPULL": "PRESSER/TIRER"}
+         "INTER": "INTERSECTION", "ELEV": "ÉLÉVATION", "PRESSPULL": "PRESSER/TIRER",
+         "FILLET": "RACCORD", "CHAMFER": "CHANFREIN"}
 
 HEIGHT_PROMPT = "Hauteur (bougez la souris ou tapez une valeur) :"
 PROMPTS = {
@@ -132,6 +137,9 @@ VIEWS = {"V_TOP": (-90.0, 90.0, "Dessus"), "V_FRONT": (-90.0, 0.0, "Face"),
 
 HELP_TEXT = """DESSIN 2D : L ligne · PL polyligne · REC rectangle · C cercle · COT cote
 SOLIDES 3D : BO boîte · CY cylindre · CONE · SP sphère · EXT extrusion (d'un rectangle, polyligne fermée ou cercle)
+RA RACCORD (congé) · CH CHANFREIN : cliquez les arêtes droites d'un solide (elles s'éclairent),
+  tapez le rayon / la distance si besoin, puis Entrée. Arête saillante = matière retirée, rentrante = ajoutée.
+IMPORT : importe un fichier DXF (lignes, polylignes, cercles, arcs, splines, blocs) ; PT extrude ensuite les contours fermés.
 PT PRESSER/TIRER : cliquez une face d'un solide puis tirez (ajoute de la matière) ou enfoncez (en retire) ;
   sur un rectangle, cercle ou polyligne fermée, PT l'extrude directement.
 BOOLÉENS : UNI union · SOUS soustraction (solides à garder, Entrée, solides à retirer, Entrée) · INT intersection
@@ -398,16 +406,33 @@ def mesh_regions(V, T, feat):
             regions.append({"n": normals[ti], "p": V[T[ti][0]], "faces": [], "ok": True, "feat": False})
         fregion.append(roots[r])
         regions[roots[r]]["faces"].append(ti)
-    for key, tl in edges.items():
-        if len(tl) == 2 and fregion[tl[0]] != fregion[tl[1]]:
-            for ti in tl:
-                reg = regions[fregion[ti]]
-                if key in feat:
-                    reg["feat"] = True
-                else:
-                    reg["ok"] = False
     for reg in regions:
-        reg["ok"] = reg["ok"] and reg["feat"]
+        reg["area"] = sum(length(cross(sub(V[T[ti][1]], V[T[ti][0]]), sub(V[T[ti][2]], V[T[ti][0]]))) / 2
+                          for ti in reg["faces"])
+        reg["smooth_len"], reg["smooth_nb"] = 0.0, set()
+    for (i, j), tl in edges.items():
+        if len(tl) == 2 and fregion[tl[0]] != fregion[tl[1]]:
+            ra, rb = fregion[tl[0]], fregion[tl[1]]
+            if (i, j) in feat:
+                regions[ra]["feat"] = regions[rb]["feat"] = True
+            else:
+                L = dist(V[i], V[j])
+                for r1, r2 in ((ra, rb), (rb, ra)):
+                    regions[r1]["smooth_len"] += L
+                    regions[r1]["smooth_nb"].add(r2)
+    for reg in regions:
+        reg["width"] = reg["area"] / max(reg["smooth_len"] / 2, 1e-12) if reg["smooth_len"] else float("inf")
+    for reg in regions:
+        # Une facette de surface courbe est étroite et bordée en douceur des deux côtés ;
+        # une vraie face plane peut toucher un congé sans devenir « courbe ».
+        nb = reg["smooth_nb"]
+        if not nb:
+            reg["ok"] = reg["feat"]
+        elif len(nb) == 1:
+            reg["ok"] = True
+        else:
+            reg["ok"] = reg["width"] > 3 * min(regions[r]["width"] for r in nb)
+        del reg["smooth_nb"]
     return regions, fregion
 
 
@@ -595,6 +620,98 @@ def prism_manifold(tris, n, o0, o1):
     return m
 
 
+_edge_cache = {}
+
+
+def solid_edges(e):
+    """Arêtes droites entre deux faces planes d'un solide (candidates aux congés/chanfreins)."""
+    c = _edge_cache.get(id(e))
+    if c is not None and c[0] is e:
+        return c[1]
+    if len(_edge_cache) > 2000:
+        _edge_cache.clear()
+    V, T = to_indexed(e)
+    feat = mesh_features(V, T)
+    regions, fregion = mesh_regions(V, T, feat)
+    around = {}
+    for ti, (a, b, cc) in enumerate(T):
+        for i, j, k in ((a, b, cc), (b, cc, a), (cc, a, b)):
+            around.setdefault((min(i, j), max(i, j)), []).append((ti, k))
+    groups = {}
+    for key in feat:
+        tl = around.get(key)
+        if not tl or len(tl) != 2:
+            continue
+        (ta, ka), (tb, kb) = tl
+        ra, rb = fregion[ta], fregion[tb]
+        if ra == rb or not (regions[ra]["ok"] and regions[rb]["ok"]):
+            continue
+        if ra > rb:
+            ra, rb, ka, kb = rb, ra, kb, ka
+        groups.setdefault((ra, rb), []).append((key, ka, kb))
+    out = []
+    for (ra, rb), segs in groups.items():
+        n1, n2 = tuple(regions[ra]["n"]), tuple(regions[rb]["n"])
+        d = norm(cross(n1, n2))
+        if length(d) < 1e-9:
+            continue
+        (i0, j0), ka, kb = segs[0]
+        a0 = V[i0]
+
+        def inward(k, n):
+            w = sub(V[k], a0)
+            w = sub(w, mul(d, dot(w, d)))
+            w = sub(w, mul(n, dot(w, n)))
+            return norm(w)
+        t1, t2 = inward(ka, n1), inward(kb, n2)
+        if length(t1) < 0.5 or length(t2) < 0.5:
+            continue
+        convex = dot(t1, n2) < 0
+        L0 = sub(a0, mul(d, dot(a0, d)))
+        iv = sorted((min(dot(V[i], d), dot(V[j], d)), max(dot(V[i], d), dot(V[j], d))) for (i, j), _, _ in segs)
+        merged = [list(iv[0])]
+        for lo, hi in iv[1:]:
+            if lo <= merged[-1][1] + 1e-6:
+                merged[-1][1] = max(merged[-1][1], hi)
+            else:
+                merged.append([lo, hi])
+        for lo, hi in merged:
+            if hi - lo > 1e-6:
+                out.append({"a": add(L0, mul(d, lo)), "b": add(L0, mul(d, hi)), "n1": n1, "n2": n2,
+                            "t1": t1, "t2": t2, "convex": convex})
+    _edge_cache[id(e)] = (e, out)
+    return out
+
+
+def edge_tool(ed, mode, r):
+    """Volume à retirer (arête saillante) ou à ajouter (rentrante) pour un congé ou un chanfrein."""
+    a, b = ed["a"], ed["b"]
+    e = norm(sub(b, a))
+    L = dist(a, b)
+    t1, t2, n1, n2 = ed["t1"], ed["t2"], ed["n1"], ed["n2"]
+    s = 1.0 if ed["convex"] else -1.0
+    phi = math.acos(max(-1.0, min(1.0, dot(t1, t2))))
+    if phi < 1e-3 or phi > math.pi - 1e-3:
+        return None
+    m = 1.5 * r + 1e-3
+    if mode == "CHAMFER":
+        T1, T2, arc = mul(t1, r), mul(t2, r), []
+    else:
+        k = r / math.tan(phi / 2)
+        T1, T2 = mul(t1, k), mul(t2, k)
+        c = mul(norm(add(t1, t2)), r / math.sin(phi / 2))
+        u0, u1 = norm(sub(T2, c)), norm(sub(T1, c))
+        ang = math.acos(max(-1.0, min(1.0, dot(u0, u1))))
+        w = norm(sub(u1, mul(u0, dot(u0, u1))))
+        N = 16
+        arc = [add(c, mul(add(mul(u0, math.cos(ang * i / N)), mul(w, math.sin(ang * i / N))), r))
+               for i in range(1, N)]
+    poly = [T1, add(T1, mul(n1, s * m)), add(mul(n1, s * m), mul(n2, s * m)), add(T2, mul(n2, s * m)), T2] + arc
+    ext = 1e-3
+    start = sub(a, mul(e, ext))
+    return make_ext([add(start, P) for P in poly], e, L + 2 * ext, False)
+
+
 def to_manifold(e):
     V, T = to_indexed(e)
     m = Manifold(Mesh(vert_properties=np.array(V, dtype=np.float32),
@@ -733,6 +850,82 @@ def export_dxf(doc, path):
         f.write("\n".join(out) + "\n")
 
 
+def import_dxf_file(doc, path):
+    """Ajoute au dessin les objets d'un fichier DXF. Renvoie (nombre, ignorés, calques ajoutés)."""
+    import ezdxf
+    from ezdxf import path as dxfpath, recover
+    from ezdxf.colors import aci2rgb
+    try:
+        dxf = ezdxf.readfile(path)
+    except Exception:
+        dxf, _ = recover.readfile(path)
+    new, skipped, added_layers = [], {}, 0
+    before = doc.state()
+
+    def layer_of(ent):
+        nonlocal added_layers
+        name = ent.dxf.get("layer", "0") or "0"
+        if name not in doc.layers:
+            color = "#ffffff"
+            try:
+                lay = dxf.layers.get(name)
+                aci = abs(lay.color)
+                if lay.rgb is not None:
+                    color = "#%02x%02x%02x" % tuple(lay.rgb)
+                elif aci not in (0, 7, 256):
+                    color = "#%02x%02x%02x" % tuple(aci2rgb(aci))
+            except Exception:
+                pass
+            doc.layers[name] = color
+            added_layers += 1
+        return name
+
+    def v3(v):
+        return [float(v[0]), float(v[1]), float(v[2])]
+
+    def handle(ent, depth=0):
+        t = ent.dxftype()
+        try:
+            if t == "INSERT" and depth < 8:
+                for sub_ent in ent.virtual_entities():
+                    handle(sub_ent, depth + 1)
+                return
+            if t == "LINE":
+                new.append({"type": "line", "p1": v3(ent.dxf.start), "p2": v3(ent.dxf.end), "layer": layer_of(ent)})
+                return
+            if t == "CIRCLE":
+                c = ent.ocs().to_wcs(ent.dxf.center)
+                n = v3(ent.dxf.get("extrusion", (0, 0, 1)))
+                new.append({"type": "circle", "c": v3(c), "r": float(ent.dxf.radius), "n": list(norm(tuple(n))),
+                            "layer": layer_of(ent)})
+                return
+            if t in ("LWPOLYLINE", "POLYLINE", "ARC", "ELLIPSE", "SPLINE"):
+                if t == "POLYLINE" and (ent.is_poly_face_mesh or ent.is_polygon_mesh):
+                    skipped["maillage"] = skipped.get("maillage", 0) + 1
+                    return
+                pts = [v3(v) for v in dxfpath.make_path(ent).flattening(0.05)]
+                clean = []
+                for P in pts:
+                    if not clean or dist(tuple(P), tuple(clean[-1])) > 1e-9:
+                        clean.append(P)
+                closed = len(clean) > 2 and dist(tuple(clean[0]), tuple(clean[-1])) < 1e-6
+                if closed:
+                    clean.pop()
+                if len(clean) >= 2:
+                    new.append({"type": "pline", "pts": clean, "closed": closed, "layer": layer_of(ent)})
+                return
+        except Exception:
+            pass
+        skipped[t] = skipped.get(t, 0) + 1
+
+    for ent in dxf.modelspace():
+        handle(ent)
+    if new:
+        doc.undo_stack.append(before)
+        doc.entities.extend(new)
+    return len(new), skipped, added_layers
+
+
 def export_stl(doc, path):
     lines, count = ["solid minicad"], 0
     for e in doc.entities:
@@ -823,6 +1016,8 @@ class CanvasLogic:
         self.keep = set()
         self.profiles = []
         self.pp = None
+        self.edge_sel, self.edge_hover = [], None
+        self.fillet_r, self.chamfer_d = 5.0, 5.0
         self.last_point = None
         self.last_cmd = None
         self.selection = set()
@@ -1066,6 +1261,17 @@ class CanvasLogic:
         if ev.button() != Qt.LeftButton:
             return
         self.setFocus()
+        if self.tool in ("FILLET", "CHAMFER"):
+            hit = self.edge_under(pos)
+            if hit is None:
+                self.win.log("Cliquez près d'une arête droite d'un solide (entre deux faces planes).")
+            elif hit in self.edge_sel:
+                self.edge_sel.remove(hit)
+            else:
+                self.edge_sel.append(hit)
+            self.prompt()
+            self.update()
+            return
         if self.tool and not self.selecting:
             if self.is_height_step():
                 self.compute_cursor(pos)
@@ -1103,6 +1309,7 @@ class CanvasLogic:
                 self.update_view()
         self.mouse, self.mouse_in = pos, True
         self.hover = self.face_under(pos) if (self.hover_wanted() and not self.drag) else None
+        self.edge_hover = self.edge_under(pos) if (self.tool in ("FILLET", "CHAMFER") and not self.drag) else None
         self.cursor_w = self.compute_cursor(pos)
         if self.box_start is not None:
             self.box_end = pos
@@ -1223,6 +1430,12 @@ class CanvasLogic:
         if cmd == "ZOOMEXT":
             self.zoom_extents()
             return
+        if cmd == "IMPORT":
+            self.win.import_dxf()
+            return
+        if cmd in ("FILLET", "CHAMFER") and not HAS_MANIFOLD:
+            self.win.log("Congés/chanfreins indisponibles : tapez  pip install numpy manifold3d")
+            return
         self.tool, self.step, self.pts, self.vals = cmd, 0, [], []
         if cmd in NEEDS_SEL:
             if cmd == "SUB":
@@ -1243,6 +1456,12 @@ class CanvasLogic:
 
     def prompt(self):
         if not self.tool:
+            return
+        if self.tool in ("FILLET", "CHAMFER"):
+            val = self.fillet_r if self.tool == "FILLET" else self.chamfer_d
+            what = "rayon" if self.tool == "FILLET" else "distance"
+            self.win.set_prompt(f"{NAMES[self.tool]} — Cliquez les arêtes ({len(self.edge_sel)} choisie(s), "
+                                f"{what} = {fmt_len(val)} ; tapez une valeur pour le changer, Entrée pour appliquer) :")
             return
         if self.selecting:
             txt = ("Solides à soustraire (Entrée pour valider) :" if self.tool == "SUB" and self.sub_phase == 2
@@ -1602,7 +1821,71 @@ class CanvasLogic:
         self.win.changed()
         self.end_tool()
 
+    def edge_under(self, q):
+        best = None
+        for i, e in enumerate(self.doc.entities):
+            if e["type"] != "solid":
+                continue
+            for k, ed in enumerate(solid_edges(e)):
+                A, B = self.proj(ed["a"]), self.proj(ed["b"])
+                d = seg_dist2d(q, A, B)
+                if d < 8 and (best is None or d < best[0]):
+                    dx, dy = B.x() - A.x(), B.y() - A.y()
+                    l2 = dx * dx + dy * dy
+                    t = 0.5 if l2 == 0 else max(0.0, min(1.0, ((q.x() - A.x()) * dx + (q.y() - A.y()) * dy) / l2))
+                    if self.point_visible(add(ed["a"], mul(sub(ed["b"], ed["a"]), t))):
+                        best = (d, i, k)
+        return (best[1], best[2]) if best else None
+
+    def do_edges(self):
+        if not self.edge_sel:
+            self.end_tool()
+            return
+        mode = self.tool
+        r = self.fillet_r if mode == "FILLET" else self.chamfer_d
+        ents = self.doc.entities
+        by_ent = {}
+        for i, k in self.edge_sel:
+            by_ent.setdefault(i, []).append(solid_edges(ents[i])[k])
+        results = {}
+        try:
+            for i, eds in by_ent.items():
+                cut = add_m = None
+                for ed in eds:
+                    tool_e = edge_tool(ed, mode, r)
+                    if tool_e is None:
+                        continue
+                    m = to_manifold(tool_e)
+                    if ed["convex"]:
+                        cut = m if cut is None else cut + m
+                    else:
+                        add_m = m if add_m is None else add_m + m
+                res = to_manifold(ents[i])
+                if cut is not None:
+                    res = res - cut
+                if add_m is not None:
+                    res = res + add_m
+                if res.is_empty():
+                    raise ValueError("le résultat est vide (rayon trop grand ?)")
+                results[i] = res
+        except Exception as ex:
+            self.win.log(f"Échec du {NAMES[mode].lower()} : {ex}")
+            self.end_tool()
+            return
+        self.doc.snapshot()
+        for i, res in results.items():
+            ne = from_manifold(res)
+            ne["layer"] = ents[i].get("layer", "0")
+            ents[i] = ne
+        n = len(self.edge_sel)
+        self.win.log(f"{NAMES[mode]} de {fmt_len(r)} appliqué sur {n} arête(s).")
+        self.win.changed()
+        self.end_tool()
+
     def finish(self):
+        if self.tool in ("FILLET", "CHAMFER"):
+            self.do_edges()
+            return
         if self.selecting:
             self.objects_chosen()
             return
@@ -1617,6 +1900,7 @@ class CanvasLogic:
         self.tool, self.step, self.pts, self.vals = None, 0, [], []
         self.plane, self.selecting, self.sub_phase, self.profiles = None, False, 0, []
         self.hover = None
+        self.edge_sel, self.edge_hover = [], None
         if not silent:
             self.win.set_prompt("Commande :")
         self.update()
@@ -1673,6 +1957,21 @@ class CanvasLogic:
             elif self.last_cmd:
                 self.start(self.last_cmd)
             return
+        if self.tool in ("FILLET", "CHAMFER"):
+            try:
+                v = float(t)
+            except ValueError:
+                v = None
+            if v is not None and v > 0:
+                if self.tool == "FILLET":
+                    self.fillet_r = v
+                else:
+                    self.chamfer_d = v
+                self.prompt()
+                return
+            if v is not None:
+                self.win.log("La valeur doit être positive.")
+                return
         if self.tool and not self.selecting:
             if self.tool == "PLINE" and up in ("C", "CLORE"):
                 if len(self.pts) >= 3:
@@ -1875,6 +2174,16 @@ class CanvasLogic:
         c, t = self.cursor_w, self.tool
         pen = QPen(PREVIEW_COLOR, 1, Qt.DashLine)
         wires = []
+        if self.tool in ("FILLET", "CHAMFER"):
+            ents = self.doc.entities
+            for (i, k), col, wdt in ([(h, SEL_COLOR, 3.0) for h in self.edge_sel] +
+                                     ([(self.edge_hover, PREVIEW_COLOR, 3.0)] if self.edge_hover else [])):
+                if i < len(ents):
+                    eds = solid_edges(ents[i])
+                    if k < len(eds):
+                        p.setPen(QPen(col, wdt))
+                        p.drawLine(self.proj(eds[k]["a"]), self.proj(eds[k]["b"]))
+            return
         if self.tool == "PRESSPULL" and self.step == 1:
             pp = self.pp
             p.setPen(Qt.NoPen)
@@ -2367,6 +2676,7 @@ class MainWindow(QMainWindow):
         f.addAction(self.act("Enregistrer", self.save_file, "Ctrl+S"))
         f.addAction(self.act("Enregistrer sous…", self.save_file_as, "Ctrl+Shift+S"))
         f.addSeparator()
+        f.addAction(self.act("Importer un DXF…", self.import_dxf, "Ctrl+I"))
         f.addAction(self.act("Exporter en DXF (3D)…", self.export_dxf))
         f.addAction(self.act("Exporter en STL (impression 3D)…", self.export_stl))
         f.addSeparator()
@@ -2418,6 +2728,10 @@ class MainWindow(QMainWindow):
         pp = self.cmd_act("Presser/Tirer", "PRESSPULL")
         s.addAction(pp)
         tb2.addAction(pp)
+        for label, cmd in (("Raccord", "FILLET"), ("Chanfrein", "CHAMFER")):
+            a = self.cmd_act(label, cmd)
+            s.addAction(a)
+            tb2.addAction(a)
         s.addSeparator()
         tb2.addSeparator()
         for label, cmd in (("Union", "UNION"), ("Soustraction", "SUB"), ("Intersection", "INTER")):
@@ -2620,6 +2934,28 @@ class MainWindow(QMainWindow):
             path += ".mcad"
         self.doc.path = path
         return self.save_file()
+
+    def import_dxf(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Importer un DXF", "", "DXF (*.dxf)")
+        if not path:
+            return
+        try:
+            n, skipped, layers = import_dxf_file(self.doc, path)
+        except ImportError:
+            QMessageBox.warning(self, APP_NAME, "L'import DXF nécessite le module ezdxf :\n  pip install ezdxf")
+            return
+        except Exception as ex:
+            QMessageBox.critical(self, APP_NAME, f"Impossible de lire ce DXF :\n{ex}")
+            return
+        self.refresh_layers()
+        self.changed()
+        self.canvas.zoom_extents()
+        msg = f"DXF importé : {n} objet(s)"
+        if layers:
+            msg += f", {layers} calque(s) ajouté(s)"
+        if skipped:
+            msg += " — ignorés : " + ", ".join(f"{k} ×{v}" for k, v in sorted(skipped.items()))
+        self.log(msg)
 
     def export_dxf(self):
         path, _ = QFileDialog.getSaveFileName(self, "Exporter en DXF", "dessin.dxf", "DXF (*.dxf)")

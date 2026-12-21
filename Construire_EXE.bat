@@ -20,10 +20,10 @@ if not defined PY (
 
 echo  [1/3] Installation des composants (quelques minutes la premiere fois)...
 %PY% -m pip install --upgrade pip >nul
-%PY% -m pip install PySide6 numpy manifold3d pyinstaller || goto erreur
+%PY% -m pip install PySide6 numpy manifold3d ezdxf pyinstaller || goto erreur
 
 echo  [2/3] Compilation de l'executable...
-%PY% -m PyInstaller --noconfirm --clean --onefile --windowed --collect-all manifold3d --name MiniCAD3D minicad3d.py || goto erreur
+%PY% -m PyInstaller --noconfirm --clean --onefile --windowed --collect-all manifold3d --collect-all ezdxf --name MiniCAD3D minicad3d.py || goto erreur
 
 echo  [3/3] Finalisation...
 copy /y "dist\MiniCAD3D.exe" "MiniCAD3D.exe" >nul || goto erreur

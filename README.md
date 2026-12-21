@@ -12,6 +12,8 @@ cliquez sur « Informations complémentaires » puis « Exécuter quand même »
 
 - **Solides 3D** : BOITE, CYLINDRE, CONE, SPHERE, EXTRUSION de profils
 - **Booléens** : UNION, SOUSTRACTION, INTERSECTION
+- **RACCORD** (`RA`) et **CHANFREIN** (`CH`) sur les arêtes droites des solides
+  (arêtes saillantes et rentrantes)
 - **PRESSER/TIRER** (`PT`) : cliquez une face et tirez-la (ajout de matière) ou enfoncez-la (retrait),
   trous compris ; sur un contour fermé, PT l'extrude directement
 - **Dessin 2D** : ligne, polyligne, rectangle, cercle, cote
@@ -22,14 +24,15 @@ cliquez sur « Informations complémentaires » puis « Exécuter quand même »
 - **SCU dynamique (F6)** : survolez une face plane d'un solide pour dessiner directement dessus
   (boîte, cylindre, cône, rectangle, cercle, ligne…), la hauteur part perpendiculairement à la face
 - Ligne de commande façon AutoCAD, accrochages aux objets, ortho, grille, calques
-- Fichiers `.mcad`, export **DXF** (3D) et **STL** (impression 3D)
+- Fichiers `.mcad`, **import DXF** (lignes, polylignes, cercles, arcs, splines, blocs, calques),
+  export **DXF** (3D) et **STL** (impression 3D)
 
 Tapez `AIDE` (ou F1) dans le logiciel pour la liste des commandes.
 
 ## Lancer depuis le code source
 
 ```
-pip install PySide6 numpy manifold3d
+pip install PySide6 numpy manifold3d ezdxf
 python minicad3d.py
 ```
 
