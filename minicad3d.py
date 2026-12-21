@@ -37,7 +37,7 @@ except Exception:
     HAS_NP = False
 
 try:
-    from manifold3d import Manifold, Mesh
+    from manifold3d import Manifold, Mesh, CrossSection
     HAS_MANIFOLD = HAS_NP
 except Exception:
     HAS_MANIFOLD = False
@@ -91,6 +91,7 @@ COMMANDS = {
     "PT": "PRESSPULL", "PRESSERTIRER": "PRESSPULL", "APPUYERTIRER": "PRESSPULL",
     "RA": "FILLET", "RACCORD": "FILLET", "RACCORDARETE": "FILLET", "CONGE": "FILLET", "CONGÉ": "FILLET",
     "FILLET": "FILLET", "FILLETEDGE": "FILLET",
+    "REV": "REVOLVE", "REVOLUTION": "REVOLVE", "RÉVOLUTION": "REVOLVE", "REVOLVE": "REVOLVE",
     "CH": "CHAMFER", "CHANFREIN": "CHAMFER", "CHANFREINARETE": "CHAMFER", "CHAMFER": "CHAMFER",
     "IMPORT": "IMPORT", "IMPORTER": "IMPORT", "DXFIN": "IMPORT",
     "PRESSPULL": "PRESSPULL", "PRESSER": "PRESSPULL", "TIRER": "PRESSPULL",
@@ -107,7 +108,7 @@ NAMES = {"LINE": "LIGNE", "PLINE": "POLYLIGNE", "RECT": "RECTANGLE", "CIRCLE": "
          "ERASE": "EFFACER", "BOX": "BOÎTE", "CYL": "CYLINDRE", "CONE": "CÔNE",
          "SPHERE": "SPHÈRE", "EXT": "EXTRUSION", "UNION": "UNION", "SUB": "SOUSTRACTION",
          "INTER": "INTERSECTION", "ELEV": "ÉLÉVATION", "PRESSPULL": "PRESSER/TIRER",
-         "FILLET": "RACCORD", "CHAMFER": "CHANFREIN"}
+         "FILLET": "RACCORD", "CHAMFER": "CHANFREIN", "REVOLVE": "RÉVOLUTION"}
 
 HEIGHT_PROMPT = "Hauteur (bougez la souris ou tapez une valeur) :"
 PROMPTS = {
@@ -125,11 +126,13 @@ PROMPTS = {
     "CONE": ["Centre de la base :", "Rayon :", HEIGHT_PROMPT],
     "SPHERE": ["Centre :", "Rayon :"],
     "EXT": ["Hauteur d'extrusion (souris ou valeur) :"],
+    "REVOLVE": ["Premier point de l'axe (ou X / Y / Z pour un axe passant par l'origine) :",
+                "Deuxième point de l'axe :", "Angle de révolution en degrés (Entrée = 360) :"],
     "PRESSPULL": ["Cliquez une face plane d'un solide, ou un contour fermé :",
                   "Distance (souris ou valeur ; négatif = enfoncer) :"],
     "ELEV": ["Nouvelle élévation Z du plan de travail (valeur ou clic sur un point) :"],
 }
-NEEDS_SEL = {"MOVE", "COPY", "ROTATE", "ERASE", "EXT", "UNION", "INTER", "SUB"}
+NEEDS_SEL = {"MOVE", "COPY", "ROTATE", "ERASE", "EXT", "UNION", "INTER", "SUB", "REVOLVE"}
 
 VIEWS = {"V_TOP": (-90.0, 90.0, "Dessus"), "V_FRONT": (-90.0, 0.0, "Face"),
          "V_RIGHT": (0.0, 0.0, "Droite"), "V_ISOSE": (-45.0, 35.264, "Iso SE"),
@@ -137,7 +140,8 @@ VIEWS = {"V_TOP": (-90.0, 90.0, "Dessus"), "V_FRONT": (-90.0, 0.0, "Face"),
 
 HELP_TEXT = """DESSIN 2D : L ligne · PL polyligne · REC rectangle · C cercle · COT cote
 SOLIDES 3D : BO boîte · CY cylindre · CONE · SP sphère · EXT extrusion (d'un rectangle, polyligne fermée ou cercle)
-RA RACCORD (congé) · CH CHANFREIN : cliquez les arêtes droites d'un solide (elles s'éclairent),
+REV RÉVOLUTION : choisissez des profils fermés, Entrée, puis l'axe (2 points, ou X / Y / Z) et l'angle (Entrée = 360°).
+RA RACCORD (congé) · CH CHANFREIN : cliquez les arêtes d'un solide, droites ou circulaires (elles s'éclairent),
   tapez le rayon / la distance si besoin, puis Entrée. Arête saillante = matière retirée, rentrante = ajoutée.
 IMPORT : importe un fichier DXF (lignes, polylignes, cercles, arcs, splines, blocs) ; PT extrude ensuite les contours fermés.
 PT PRESSER/TIRER : cliquez une face d'un solide puis tirez (ajoute de la matière) ou enfoncez (en retire) ;
@@ -368,6 +372,15 @@ def build_solid(e):
                                                (min(b, c), max(b, c)) in feat,
                                                (min(c, a), max(c, a)) in feat]))
         wire = [[V[i], V[j]] for i, j in feat]
+        if not feat:
+            # Pièce entièrement lisse (tore, révolution…) : filaire montrant ses facettes.
+            nrm = [norm(cross(sub(V[b], V[a]), sub(V[c], V[a]))) for a, b, c in T]
+            seen = {}
+            for ti, (a, b, c) in enumerate(T):
+                for i, j in ((a, b), (b, c), (c, a)):
+                    seen.setdefault((min(i, j), max(i, j)), []).append(ti)
+            wire = [[V[i], V[j]] for (i, j), tl in seen.items()
+                    if len(tl) == 2 and dot(nrm[tl[0]], nrm[tl[1]]) < 0.9998]
         used = sorted({i for ij in feat for i in ij})[:3000]
         snaps = [("end", V[i]) for i in used]
         regions, fregion = mesh_regions(V, T, feat)
@@ -677,17 +690,86 @@ def solid_edges(e):
                 merged.append([lo, hi])
         for lo, hi in merged:
             if hi - lo > 1e-6:
-                out.append({"a": add(L0, mul(d, lo)), "b": add(L0, mul(d, hi)), "n1": n1, "n2": n2,
-                            "t1": t1, "t2": t2, "convex": convex})
+                out.append({"kind": "line", "a": add(L0, mul(d, lo)), "b": add(L0, mul(d, hi)),
+                            "n1": n1, "n2": n2, "t1": t1, "t2": t2, "convex": convex})
+    out += circular_edges(V, T, regions, fregion, feat, around)
     _edge_cache[id(e)] = (e, out)
     return out
 
 
-def edge_tool(ed, mode, r):
-    """Volume à retirer (arête saillante) ou à ajouter (rentrante) pour un congé ou un chanfrein."""
-    a, b = ed["a"], ed["b"]
-    e = norm(sub(b, a))
-    L = dist(a, b)
+def circular_edges(V, T, regions, fregion, feat, around):
+    """Bords circulaires entre une face plane et une surface courbe (dessus de cylindre, bord de trou)."""
+    rims = {}
+    for key in feat:
+        tl = around.get(key)
+        if not tl or len(tl) != 2:
+            continue
+        (ta, ka), (tb, kb) = tl
+        ra, rb = fregion[ta], fregion[tb]
+        oka, okb = regions[ra]["ok"], regions[rb]["ok"]
+        if oka and not okb:
+            rims.setdefault(ra, []).append((key, ka, tb, kb))
+        elif okb and not oka:
+            rims.setdefault(rb, []).append((key, kb, ta, ka))
+    out = []
+    for r, segs in rims.items():
+        adj = {}
+        for (i, j), *_ in segs:
+            adj.setdefault(i, []).append(j)
+            adj.setdefault(j, []).append(i)
+        seen = set()
+        for start in adj:
+            if start in seen:
+                continue
+            comp, stack = [], [start]
+            seen.add(start)
+            while stack:
+                v = stack.pop()
+                comp.append(v)
+                for nb in adj[v]:
+                    if nb not in seen:
+                        seen.add(nb)
+                        stack.append(nb)
+            if len(comp) < 6 or any(len(adj[v]) != 2 for v in comp):
+                continue
+            pts = [V[v] for v in comp]
+            c = centroid(pts)
+            rad = [dist(P, c) for P in pts]
+            rho = sum(rad) / len(rad)
+            if rho < 1e-9 or max(rad) - min(rad) > 1e-3 * rho + 1e-6:
+                continue
+            n = tuple(regions[r]["n"])
+            seg = next(sg for sg in segs if sg[0][0] in adj and sg[0][0] in set(comp))
+            (i0, _j0), kp, tc, kc = seg
+            P0 = V[i0]
+            u = norm(sub(sub(P0, c), mul(n, dot(sub(P0, c), n))))
+
+            def inplane(v):
+                return norm(add(mul(u, dot(v, u)), mul(n, dot(v, n))))
+            t1 = inplane(sub(V[kp], P0))
+            t2 = inplane(sub(V[kc], P0))
+            a, b, cc = T[tc]
+            n2 = inplane(cross(sub(V[b], V[a]), sub(V[cc], V[a])))
+            if length(t1) < 0.5 or length(t2) < 0.5 or length(n2) < 0.5:
+                continue
+            order, prev, cur = [comp[0]], None, comp[0]
+            for _ in range(len(comp) - 1):
+                nxt = adj[cur][0] if adj[cur][0] != prev else adj[cur][1]
+                order.append(nxt)
+                prev, cur = cur, nxt
+            loop = [V[v] for v in order]
+            out.append({"kind": "circle", "c": c, "n": n, "u": u, "p0": P0, "rho": rho, "segs": len(comp),
+                        "loop": loop + [loop[0]], "n1": n, "n2": n2, "t1": t1, "t2": t2,
+                        "convex": dot(t1, n2) < 0})
+    return out
+
+
+def edge_polyline(ed):
+    return ed["loop"] if ed["kind"] == "circle" else [ed["a"], ed["b"]]
+
+
+def fillet_section(ed, mode, r):
+    """Section (décalages 3D depuis un point de l'arête) du volume de congé ou de chanfrein."""
     t1, t2, n1, n2 = ed["t1"], ed["t2"], ed["n1"], ed["n2"]
     s = 1.0 if ed["convex"] else -1.0
     phi = math.acos(max(-1.0, min(1.0, dot(t1, t2))))
@@ -706,10 +788,54 @@ def edge_tool(ed, mode, r):
         N = 16
         arc = [add(c, mul(add(mul(u0, math.cos(ang * i / N)), mul(w, math.sin(ang * i / N))), r))
                for i in range(1, N)]
-    poly = [T1, add(T1, mul(n1, s * m)), add(mul(n1, s * m), mul(n2, s * m)), add(T2, mul(n2, s * m)), T2] + arc
-    ext = 1e-3
-    start = sub(a, mul(e, ext))
-    return make_ext([add(start, P) for P in poly], e, L + 2 * ext, False)
+    return [T1, add(T1, mul(n1, s * m)), add(mul(n1, s * m), mul(n2, s * m)), add(T2, mul(n2, s * m)), T2] + arc
+
+
+def edge_tool_manifold(ed, mode, r):
+    """Volume à retirer (arête saillante) ou à ajouter (rentrante), comme objet Manifold."""
+    poly = fillet_section(ed, mode, r)
+    if poly is None:
+        return None
+    if ed["kind"] == "line":
+        a, b = ed["a"], ed["b"]
+        e, L, ext = norm(sub(b, a)), dist(a, b), 1e-3
+        start = sub(a, mul(e, ext))
+        return to_manifold(make_ext([add(start, P) for P in poly], e, L + 2 * ext, False))
+    c, n, u, P0 = ed["c"], ed["n"], ed["u"], ed["p0"]
+    xy = [(dot(sub(add(P0, P), c), u), dot(sub(add(P0, P), c), n)) for P in poly]
+    return revolve_xy(xy, c, n, u, 360.0, ed["segs"])
+
+
+def revolve_xy(xy, o, a, u, deg, segs):
+    """Fait tourner un contour 2D (x = distance à l'axe, y = position sur l'axe) autour de l'axe (o, a)."""
+    area = sum(xy[i][0] * xy[(i + 1) % len(xy)][1] - xy[(i + 1) % len(xy)][0] * xy[i][1] for i in range(len(xy)))
+    if area < 0:
+        xy = xy[::-1]
+    w = cross(a, u)
+    m = Manifold.revolve(CrossSection([np.array(xy, dtype=float)]), int(segs), float(abs(deg)))
+    if deg < 0:
+        m = m.rotate((0.0, 0.0, deg))
+    M = np.array([[u[0], w[0], a[0], o[0]], [u[1], w[1], a[1], o[1]], [u[2], w[2], a[2], o[2]]], dtype=float)
+    m = m.transform(M)
+    if m.is_empty():
+        raise ValueError("révolution vide")
+    return m
+
+
+def revolve_profile(pts, o, a, deg):
+    """Solide de révolution d'un profil fermé autour de l'axe (o, a)."""
+    a = norm(a)
+    c = centroid(pts)
+    rc = sub(sub(c, o), mul(a, dot(sub(c, o), a)))
+    if length(rc) < 1e-9:
+        raise ValueError("le profil est centré sur l'axe (il le traverse)")
+    u = norm(rc)
+    w = cross(a, u)
+    tol = 1e-6 * max(1.0, length(rc))
+    if any(dot(sub(P, o), u) < -tol for P in pts):
+        raise ValueError("le profil traverse l'axe de révolution")
+    xy = [(math.hypot(dot(sub(P, o), u), dot(sub(P, o), w)), dot(sub(P, o), a)) for P in pts]
+    return revolve_xy(xy, o, a, u, deg, 48)
 
 
 def to_manifold(e):
@@ -1493,11 +1619,13 @@ class CanvasLogic:
                 self.prompt()
             else:
                 self.do_sub()
-        elif t == "EXT":
+        elif t in ("EXT", "REVOLVE"):
             self.profiles = [i for i in sorted(self.selection) if is_profile(self.doc.entities[i])]
             if not self.profiles:
-                self.win.log("EXTRUSION : sélectionnez des rectangles, polylignes fermées ou cercles.")
+                self.win.log(f"{NAMES[t]} : sélectionnez des rectangles, polylignes fermées ou cercles.")
                 self.end_tool()
+                return
+            if t == "REVOLVE" and not self.bool_ready():
                 return
             self.prompt()
         else:
@@ -1585,6 +1713,20 @@ class CanvasLogic:
         if t == "PRESSPULL":
             if self.step == 0:
                 self.presspull_pick()
+            return
+        if t == "REVOLVE":
+            if self.step == 0:
+                self.pts = [p]
+                self.last_point = p
+                self.step = 1
+            elif self.step == 1:
+                if dist(p, self.pts[0]) < 1e-9:
+                    self.win.log("Les deux points de l'axe doivent être différents.")
+                    return
+                self.pts.append(p)
+                self.step = 2
+            self.prompt()
+            self.update()
             return
         if t == "ELEV":
             self.set_elev(p[2])
@@ -1827,14 +1969,16 @@ class CanvasLogic:
             if e["type"] != "solid":
                 continue
             for k, ed in enumerate(solid_edges(e)):
-                A, B = self.proj(ed["a"]), self.proj(ed["b"])
-                d = seg_dist2d(q, A, B)
-                if d < 8 and (best is None or d < best[0]):
-                    dx, dy = B.x() - A.x(), B.y() - A.y()
-                    l2 = dx * dx + dy * dy
-                    t = 0.5 if l2 == 0 else max(0.0, min(1.0, ((q.x() - A.x()) * dx + (q.y() - A.y()) * dy) / l2))
-                    if self.point_visible(add(ed["a"], mul(sub(ed["b"], ed["a"]), t))):
-                        best = (d, i, k)
+                pl = edge_polyline(ed)
+                for a3, b3 in zip(pl, pl[1:]):
+                    A, B = self.proj(a3), self.proj(b3)
+                    d = seg_dist2d(q, A, B)
+                    if d < 8 and (best is None or d < best[0]):
+                        dx, dy = B.x() - A.x(), B.y() - A.y()
+                        l2 = dx * dx + dy * dy
+                        t = 0.5 if l2 == 0 else max(0.0, min(1.0, ((q.x() - A.x()) * dx + (q.y() - A.y()) * dy) / l2))
+                        if self.point_visible(add(a3, mul(sub(b3, a3), t))):
+                            best = (d, i, k)
         return (best[1], best[2]) if best else None
 
     def do_edges(self):
@@ -1852,10 +1996,9 @@ class CanvasLogic:
             for i, eds in by_ent.items():
                 cut = add_m = None
                 for ed in eds:
-                    tool_e = edge_tool(ed, mode, r)
-                    if tool_e is None:
+                    m = edge_tool_manifold(ed, mode, r)
+                    if m is None:
                         continue
-                    m = to_manifold(tool_e)
                     if ed["convex"]:
                         cut = m if cut is None else cut + m
                     else:
@@ -1882,7 +2025,36 @@ class CanvasLogic:
         self.win.changed()
         self.end_tool()
 
+    def do_revolve(self, deg):
+        if abs(deg) < 1e-9:
+            self.win.log("L'angle ne peut pas être nul.")
+            return
+        deg = max(-360.0, min(360.0, deg))
+        o, a = self.pts[0], norm(sub(self.pts[1], self.pts[0]))
+        ents, done = self.doc.entities, 0
+        new = {}
+        for i in self.profiles:
+            pts, _, _ = self.profile_data(ents[i])
+            try:
+                ne = from_manifold(revolve_profile(pts, o, a, deg))
+            except Exception as ex:
+                self.win.log(f"RÉVOLUTION impossible pour un profil : {ex}")
+                continue
+            ne["layer"] = ents[i].get("layer", "0")
+            new[i] = ne
+        if new:
+            self.doc.snapshot()
+            for i, ne in new.items():
+                ents[i] = ne
+                done += 1
+            self.win.log(f"{done} profil(s) tourné(s) de {fmt_len(deg)}°.")
+            self.win.changed()
+        self.end_tool()
+
     def finish(self):
+        if self.tool == "REVOLVE" and self.step == 2 and not self.selecting:
+            self.do_revolve(360.0)
+            return
         if self.tool in ("FILLET", "CHAMFER"):
             self.do_edges()
             return
@@ -1894,7 +2066,7 @@ class CanvasLogic:
         self.end_tool()
 
     def end_tool(self, silent=False):
-        if self.tool in ("MOVE", "COPY", "ROTATE", "EXT", "UNION", "INTER", "SUB"):
+        if self.tool in ("MOVE", "COPY", "ROTATE", "EXT", "UNION", "INTER", "SUB", "REVOLVE"):
             self.selection.clear()
             self.win.update_status()
         self.tool, self.step, self.pts, self.vals = None, 0, [], []
@@ -1972,6 +2144,20 @@ class CanvasLogic:
             if v is not None:
                 self.win.log("La valeur doit être positive.")
                 return
+        if self.tool == "REVOLVE" and not self.selecting:
+            if self.step == 0 and up in ("X", "Y", "Z"):
+                axis = {"X": EX, "Y": EY, "Z": EZ}[up]
+                self.pts = [(0.0, 0.0, 0.0), axis]
+                self.step = 2
+                self.prompt()
+                self.update()
+                return
+            if self.step == 2:
+                try:
+                    self.do_revolve(float(t))
+                except ValueError:
+                    self.win.log("Tapez un angle en degrés, ou Entrée pour 360.")
+                return
         if self.tool and not self.selecting:
             if self.tool == "PLINE" and up in ("C", "CLORE"):
                 if len(self.pts) >= 3:
@@ -2014,7 +2200,13 @@ class CanvasLogic:
             self.win.log(f"Commande inconnue : « {t} ». Tapez AIDE.")
 
     def all_points(self):
-        return [P for e in self.doc.entities for pl in entity_wire(e) for P in pl]
+        pts = []
+        for e in self.doc.entities:
+            if e["type"] == "solid":
+                pts += [P for f, _ in solid_data(e)["faces"] for P in f]
+            else:
+                pts += [P for pl in entity_wire(e) for P in pl]
+        return pts
 
     def zoom_extents(self):
         pts = self.all_points()
@@ -2174,6 +2366,20 @@ class CanvasLogic:
         c, t = self.cursor_w, self.tool
         pen = QPen(PREVIEW_COLOR, 1, Qt.DashLine)
         wires = []
+        if self.tool == "REVOLVE" and not self.selecting and self.pts:
+            a = self.pts[0]
+            b = self.pts[1] if len(self.pts) > 1 else c
+            if dist(a, b) > 1e-9:
+                d = norm(sub(b, a))
+                ext = 2000.0 / max(self.s, 1e-6)
+                p.setPen(QPen(QColor(255, 120, 120), 1, Qt.DashDotLine))
+                p.drawLine(self.proj(sub(a, mul(d, ext))), self.proj(add(b, mul(d, ext))))
+                p.setPen(QPen(QColor(255, 120, 120), 2))
+                p.drawLine(self.proj(a), self.proj(b))
+            sel_pen = QPen(SEL_COLOR, 1.6, Qt.DashLine)
+            for i in self.profiles:
+                self.draw_wire(p, entity_wire(self.doc.entities[i]), sel_pen)
+            return
         if self.tool in ("FILLET", "CHAMFER"):
             ents = self.doc.entities
             for (i, k), col, wdt in ([(h, SEL_COLOR, 3.0) for h in self.edge_sel] +
@@ -2182,7 +2388,7 @@ class CanvasLogic:
                     eds = solid_edges(ents[i])
                     if k < len(eds):
                         p.setPen(QPen(col, wdt))
-                        p.drawLine(self.proj(eds[k]["a"]), self.proj(eds[k]["b"]))
+                        p.drawPolyline(QPolygonF([self.proj(P) for P in edge_polyline(eds[k])]))
             return
         if self.tool == "PRESSPULL" and self.step == 1:
             pp = self.pp
@@ -2719,7 +2925,7 @@ class MainWindow(QMainWindow):
         self.addToolBar(tb2)
         s = mb.addMenu("Modé&lisation")
         for label, cmd in (("Boîte", "BOX"), ("Cylindre", "CYL"), ("Cône", "CONE"),
-                           ("Sphère", "SPHERE"), ("Extrusion", "EXT")):
+                           ("Sphère", "SPHERE"), ("Extrusion", "EXT"), ("Révolution", "REVOLVE")):
             a = self.cmd_act(label, cmd)
             s.addAction(a)
             tb2.addAction(a)

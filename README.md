@@ -10,10 +10,10 @@ cliquez sur « Informations complémentaires » puis « Exécuter quand même »
 
 ## Fonctionnalités
 
-- **Solides 3D** : BOITE, CYLINDRE, CONE, SPHERE, EXTRUSION de profils
+- **Solides 3D** : BOITE, CYLINDRE, CONE, SPHERE, EXTRUSION et **RÉVOLUTION** de profils
 - **Booléens** : UNION, SOUSTRACTION, INTERSECTION
-- **RACCORD** (`RA`) et **CHANFREIN** (`CH`) sur les arêtes droites des solides
-  (arêtes saillantes et rentrantes)
+- **RACCORD** (`RA`) et **CHANFREIN** (`CH`) sur les arêtes droites et les bords circulaires
+  (dessus de cylindre, bord de trou, pied de bossage), saillants ou rentrants
 - **PRESSER/TIRER** (`PT`) : cliquez une face et tirez-la (ajout de matière) ou enfoncez-la (retrait),
   trous compris ; sur un contour fermé, PT l'extrude directement
 - **Dessin 2D** : ligne, polyligne, rectangle, cercle, cote
