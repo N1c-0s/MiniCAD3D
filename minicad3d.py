@@ -7,6 +7,8 @@ Installation sous Windows :
         pip install PySide6 numpy manifold3d
      (numpy + manifold3d servent à UNION / SOUSTRACTION / INTERSECTION)
   3. Lancez :   python minicad3d.py
+     (affichage par la carte graphique via OpenGL ; en cas de problème :
+      python minicad3d.py --logiciel)
 
 Créer un .exe à double-cliquer :
   pip install pyinstaller
@@ -18,7 +20,7 @@ import sys
 import json
 import math
 
-from PySide6.QtCore import Qt, QPointF, QRectF
+from PySide6.QtCore import Qt, QPointF, QRectF, QTimer
 from PySide6.QtGui import (QPainter, QPen, QColor, QFont, QPolygonF, QAction,
                            QKeySequence, QPixmap, QIcon, QPalette)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
@@ -26,12 +28,27 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                                QToolBar, QComboBox, QFileDialog, QMessageBox,
                                QInputDialog, QColorDialog, QToolButton)
 
+from array import array
+
 try:
     import numpy as np
+    HAS_NP = True
+except Exception:
+    HAS_NP = False
+
+try:
     from manifold3d import Manifold, Mesh
-    HAS_MANIFOLD = True
+    HAS_MANIFOLD = HAS_NP
 except Exception:
     HAS_MANIFOLD = False
+
+try:
+    from PySide6.QtOpenGLWidgets import QOpenGLWidget
+    from PySide6.QtOpenGL import QOpenGLShaderProgram, QOpenGLShader, QOpenGLBuffer
+    from PySide6.QtGui import QSurfaceFormat, QMatrix4x4, QVector3D
+    HAS_GL = True
+except Exception:
+    HAS_GL = False
 
 APP_NAME = "MiniCAD 3D"
 FILE_FILTER = "Dessin MiniCAD (*.mcad)"
@@ -118,7 +135,10 @@ Points : clic, x,y  x,y,z  @dx,dy  @dx,dy,dz  @dist<angle — un nombre seul = d
 Hauteur des solides : bougez la souris vers le haut/bas (en vue Iso) ou tapez la valeur.
 Souris : molette = zoom · bouton du milieu = panoramique · Maj+bouton du milieu ou Ctrl+clic gauche = ORBITE · clic droit = Entrée
 Sélection : clic, ou cadre (gauche→droite = fenêtre, droite→gauche = capture). Maj+clic retire.
-F3 accrochage objet · F6 ombré · F7 grille · F8 ortho · F9 résolution · Échap annule · Suppr efface"""
+SCU DYNAMIQUE (F6) : pendant BO, CY, CONE, REC, C, L… survolez une face plane d'un solide (elle s'éclaire en bleu)
+  et cliquez : le dessin se fait sur cette face, la hauteur part vers l'extérieur (valeur négative = vers l'intérieur).
+  Les coordonnées relatives @x,y sont alors exprimées dans le plan de la face.
+F3 accrochage objet · F5 ombré · F6 SCU dynamique · F7 grille · F8 ortho · F9 résolution · Échap annule · Suppr efface"""
 
 
 # ================================================================ maths 3D
@@ -267,7 +287,7 @@ def mesh_features(V, T):
 def build_solid(e):
     """Renvoie (faces, filaire, points d'accrochage) d'un solide."""
     k = e["kind"]
-    faces, wire, snaps = [], [], []
+    faces, wire, snaps, ok = [], [], [], []
     if k == "ext":
         P = [tuple(p) for p in e["pts"]]
         n, h, sm = tuple(e["n"]), e["h"], e.get("smooth", False)
@@ -275,9 +295,11 @@ def build_solid(e):
         Tp = [add(p, mul(n, h)) for p in P]
         faces.append((P[::-1], [True] * m))
         faces.append((Tp, [True] * m))
+        ok += [True, True]
         for i in range(m):
             j = (i + 1) % m
             faces.append(([P[i], P[j], Tp[j], Tp[i]], [True, not sm, True, not sm]))
+            ok.append(not sm)
         wire += [P + [P[0]], Tp + [Tp[0]]]
         quarter = [0, m // 4, m // 2, 3 * m // 4]
         for i in (quarter if sm else range(m)):
@@ -298,8 +320,10 @@ def build_solid(e):
         apex = add(c, mul(n, h))
         m = len(B)
         faces.append((B[::-1], [True] * m))
+        ok.append(True)
         for i in range(m):
             faces.append(([B[i], B[(i + 1) % m], apex], [True, False, False]))
+            ok.append(False)
         quarter = [0, m // 4, m // 2, 3 * m // 4]
         wire.append(B + [B[0]])
         wire += [[B[i], apex] for i in quarter]
@@ -316,6 +340,7 @@ def build_solid(e):
         for j in range(nlat):
             for i in range(nlon):
                 faces.append(([S(i, j), S(i + 1, j), S(i + 1, j + 1), S(i, j + 1)], [False] * 4))
+                ok.append(False)
         for ax in (EZ, EX, EY):
             cp = circle_pts(c, r, ax)
             wire.append(cp + [cp[0]])
@@ -331,7 +356,82 @@ def build_solid(e):
         wire = [[V[i], V[j]] for i, j in feat]
         used = sorted({i for ij in feat for i in ij})[:3000]
         snaps = [("end", V[i]) for i in used]
-    return faces, wire, snaps
+        regions, fregion = mesh_regions(V, T, feat)
+        return finish_solid(faces, wire, snaps, None, regions, fregion)
+    return finish_solid(faces, wire, snaps, ok)
+
+
+def _vkey(P):
+    return (round(P[0], 5), round(P[1], 5), round(P[2], 5))
+
+
+def mesh_regions(V, T, feat):
+    """Regroupe les triangles coplanaires adjacents en faces planes."""
+    normals = [norm(cross(sub(V[b], V[a]), sub(V[c], V[a]))) for a, b, c in T]
+    parent = list(range(len(T)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    edges = {}
+    for ti, (a, b, c) in enumerate(T):
+        for i, j in ((a, b), (b, c), (c, a)):
+            edges.setdefault((min(i, j), max(i, j)), []).append(ti)
+    for key, tl in edges.items():
+        if len(tl) == 2 and dot(normals[tl[0]], normals[tl[1]]) > 0.99999:
+            ra, rb = find(tl[0]), find(tl[1])
+            if ra != rb:
+                parent[ra] = rb
+    roots, fregion, regions = {}, [], []
+    for ti in range(len(T)):
+        r = find(ti)
+        if r not in roots:
+            roots[r] = len(regions)
+            regions.append({"n": normals[ti], "p": V[T[ti][0]], "faces": [], "ok": True, "feat": False})
+        fregion.append(roots[r])
+        regions[roots[r]]["faces"].append(ti)
+    for key, tl in edges.items():
+        if len(tl) == 2 and fregion[tl[0]] != fregion[tl[1]]:
+            for ti in tl:
+                reg = regions[fregion[ti]]
+                if key in feat:
+                    reg["feat"] = True
+                else:
+                    reg["ok"] = False
+    for reg in regions:
+        reg["ok"] = reg["ok"] and reg["feat"]
+    return regions, fregion
+
+
+def finish_solid(faces, wire, snaps, ok, regions=None, fregion=None):
+    """Ajoute triangles, normales lissées et faces planes (OpenGL et SCU dynamique)."""
+    fn = [norm(newell(pts)) for pts, _ in faces]
+    raw = [triangulate(pts, fn[i]) for i, (pts, _) in enumerate(faces)]
+    vmap = {}
+    for fi, tl in enumerate(raw):
+        for tri in tl:
+            for P in tri:
+                vmap.setdefault(_vkey(P), {})[fi] = fn[fi]
+    ftris = []
+    for fi, tl in enumerate(raw):
+        nf, out = fn[fi], []
+        for tri in tl:
+            ns = []
+            for P in tri:
+                acc = (0.0, 0.0, 0.0)
+                for n2 in vmap[_vkey(P)].values():
+                    if dot(n2, nf) > 0.9:
+                        acc = add(acc, n2)
+                ns.append(norm(acc) if length(acc) > 1e-12 else nf)
+            out.append((tri, ns))
+        ftris.append(out)
+    if regions is None:
+        regions = [{"n": fn[i], "p": faces[i][0][0], "faces": [i], "ok": ok[i]} for i in range(len(faces))]
+        fregion = list(range(len(faces)))
+    return {"faces": faces, "wire": wire, "snaps": snaps, "ftris": ftris,
+            "regions": regions, "fregion": fregion}
 
 
 _cache = {}
@@ -362,7 +462,7 @@ def entity_wire(e):
         a, b, *_ = dim_points(e)
         return [[a, b], [tuple(e["p1"]), a], [tuple(e["p2"]), b]]
     if t == "solid":
-        return solid_data(e)[1]
+        return solid_data(e)["wire"]
     return []
 
 
@@ -383,7 +483,7 @@ def entity_snap_points(e):
     if t == "dim":
         return [("end", tuple(e["p1"])), ("end", tuple(e["p2"]))]
     if t == "solid":
-        return solid_data(e)[2]
+        return solid_data(e)["snaps"]
     return []
 
 
@@ -431,8 +531,8 @@ def to_indexed(e):
             i = idx[key] = len(V)
             V.append(p)
         return i
-    for pts, _ in solid_data(e)[0]:
-        for a, b, c in triangulate(pts, newell(pts)):
+    for tl in solid_data(e)["ftris"]:
+        for (a, b, c), _ in tl:
             ia, ib, ic = vid(a), vid(b), vid(c)
             if len({ia, ib, ic}) == 3:
                 T.append((ia, ib, ic))
@@ -440,10 +540,7 @@ def to_indexed(e):
 
 
 def solid_triangles(e):
-    out = []
-    for pts, _ in solid_data(e)[0]:
-        out += triangulate(pts, newell(pts))
-    return out
+    return [tri for tl in solid_data(e)["ftris"] for tri, _ in tl]
 
 
 def to_manifold(e):
@@ -605,9 +702,40 @@ def export_stl(doc, path):
 
 # ================================================================ zone 3D
 
-class Canvas(QWidget):
-    def __init__(self, win):
-        super().__init__()
+GL_DEPTH_BUFFER_BIT, GL_COLOR_BUFFER_BIT = 0x0100, 0x4000
+GL_LINES, GL_TRIANGLES = 0x0001, 0x0004
+GL_DEPTH_TEST, GL_LEQUAL, GL_FLOAT = 0x0B71, 0x0203, 0x1406
+GL_POLYGON_OFFSET_FILL, GL_MULTISAMPLE, GL_BLEND = 0x8037, 0x809D, 0x0BE2
+
+VERT_TRI = """#version 120
+attribute vec3 a_pos; attribute vec3 a_nrm; attribute vec3 a_col;
+uniform mat4 u_mvp; uniform vec3 u_light;
+varying vec3 v_col;
+void main() {
+    gl_Position = u_mvp * vec4(a_pos, 1.0);
+    float k = 0.30 + 0.70 * max(dot(normalize(a_nrm), u_light), 0.0);
+    v_col = a_col * k;
+}"""
+VERT_LINE = """#version 120
+attribute vec3 a_pos; attribute vec3 a_col;
+uniform mat4 u_mvp;
+varying vec3 v_col;
+void main() { gl_Position = u_mvp * vec4(a_pos, 1.0); v_col = a_col; }"""
+FRAG = """#version 120
+varying vec3 v_col;
+void main() { gl_FragColor = vec4(v_col, 1.0); }"""
+
+DUCS_TOOLS = {"LINE", "PLINE", "RECT", "CIRCLE", "DIM", "BOX", "CYL", "CONE", "SPHERE"}
+
+
+def rgbf(c):
+    return (c.redF(), c.greenF(), c.blueF())
+
+
+class CanvasLogic:
+    """Toute la logique de la zone 3D (caméra, commandes, sélection), commune aux deux rendus."""
+
+    def init_logic(self, win):
         self.win = win
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -625,12 +753,14 @@ class Canvas(QWidget):
         self.grid_step, self.snap_step = 10.0, 5.0
         self.grid_on, self.snap_on = True, False
         self.ortho_on, self.osnap_on = False, True
+        self.ducs_on = True
         self.shaded = True
 
         self.mouse = QPointF(-100, -100)
         self.mouse_in = False
         self.cursor_w = (0.0, 0.0, 0.0)
         self.snap_pt = self.snap_kind = None
+        self.hover = None
 
         self.tool = None
         self.step = 0
@@ -646,9 +776,18 @@ class Canvas(QWidget):
         self.drag, self.drag_last = None, None
         self.box_start = self.box_end = None
 
+        self.scene_ver = 0
+        self._ray_ver = -1
+        self._ray = None
+
     @property
     def doc(self):
         return self.win.doc
+
+    def scene_changed(self):
+        self.scene_ver += 1
+        self.hover = None
+        self.update()
 
     # ---------------------------------------------------- caméra
     def update_view(self):
@@ -710,6 +849,78 @@ class Canvas(QWidget):
             self._placed = True
             self.home()
 
+    # ---------------------------------------------------- lancer de rayon (faces sous la souris)
+    def ray_data(self):
+        if self._ray_ver == self.scene_ver:
+            return self._ray
+        self._ray_ver = self.scene_ver
+        self._ray = None
+        if not HAS_NP:
+            return None
+        tris, owner, face = [], [], []
+        for i, e in enumerate(self.doc.entities):
+            if e["type"] != "solid":
+                continue
+            for fi, tl in enumerate(solid_data(e)["ftris"]):
+                for tri, _ in tl:
+                    tris.append(tri)
+                    owner.append(i)
+                    face.append(fi)
+        if tris:
+            A = np.array(tris, dtype=float)
+            V0 = A[:, 0]
+            self._ray = (V0, A[:, 1] - V0, A[:, 2] - V0, np.array(owner), np.array(face))
+        return self._ray
+
+    def ray_hit(self, q):
+        """Face visible sous le point écran q : (entité, face, point 3D) ou None."""
+        data = self.ray_data()
+        if data is None:
+            return None
+        V0, E1, E2, owner, face = data
+        O = np.array(self.screen_to_viewplane(q))
+        d = -np.array(self.D)
+        p = np.cross(d, E2)
+        det = (E1 * p).sum(1)
+        good = np.abs(det) > 1e-12
+        inv = np.where(good, 1.0 / np.where(good, det, 1.0), 0.0)
+        s = O - V0
+        u = (s * p).sum(1) * inv
+        qv = np.cross(s, E1)
+        v = (qv @ d) * inv
+        t = (E2 * qv).sum(1) * inv
+        m = good & (u >= -1e-9) & (v >= -1e-9) & (u + v <= 1 + 1e-9)
+        if not m.any():
+            return None
+        idx = np.nonzero(m)[0]
+        k = idx[np.argmin(t[idx])]
+        X = O + d * t[k]
+        return int(owner[k]), int(face[k]), (float(X[0]), float(X[1]), float(X[2]))
+
+    def face_under(self, q):
+        hit = self.ray_hit(q)
+        if hit is None:
+            return None
+        i, fi, X = hit
+        sd = solid_data(self.doc.entities[i])
+        r = sd["fregion"][fi]
+        if not sd["regions"][r]["ok"]:
+            return None
+        return (i, r, X)
+
+    def point_visible(self, P):
+        """En mode ombré, un point caché derrière une face n'est pas accrochable."""
+        if not self.shaded:
+            return True
+        hit = self.ray_hit(self.proj(P))
+        if hit is None:
+            return True
+        return self.depth(P) >= self.depth(hit[2]) - max(1e-6, 3.0 / self.s)
+
+    def ducs_active(self):
+        return (self.ducs_on and self.tool in DUCS_TOOLS and not self.selecting
+                and self.plane is None and not self.pts)
+
     # ---------------------------------------------------- accrochage
     def is_height_step(self):
         return (self.tool in ("BOX", "CYL", "CONE") and self.step == 2) or \
@@ -723,23 +934,37 @@ class Canvas(QWidget):
             cands = [k for e in self.doc.entities for k in entity_snap_points(e)]
             if not height:
                 cands += [("end", p) for p in self.pts]
+            near = []
             for kind, pt in cands:
                 s = self.proj(pt)
                 d2 = (s.x() - q.x()) ** 2 + (s.y() - q.y()) ** 2
-                if d2 < 144 and (best is None or d2 < best[0]):
+                if d2 < 144:
+                    near.append((d2, pt, kind))
+            near.sort(key=lambda it: it[0])
+            for d2, pt, kind in near:
+                if self.point_visible(pt):
                     best = (d2, pt, kind)
+                    break
             if best:
                 self.snap_pt, self.snap_kind = tuple(best[1]), best[2]
                 return self.snap_pt
+        if self.hover is not None:
+            return self.hover[2]
         w = self.unproject(q)
+        u, v, n, o = self.current_plane()
         if self.snap_on:
-            n, st = self.current_plane()[2], self.snap_step
-            w = tuple(round(w[i] / st) * st if abs(n[i]) < 0.01 else w[i] for i in range(3))
+            st = self.snap_step
+            if self.plane is None or abs(abs(n[2]) - 1) < 1e-9 or max(abs(c) for c in n) > 0.999999:
+                w = tuple(round(w[i] / st) * st if abs(n[i]) < 0.01 else w[i] for i in range(3))
+            else:
+                d = sub(w, o)
+                w = add(o, add(mul(u, round(dot(d, u) / st) * st), mul(v, round(dot(d, v) / st) * st)))
         base = self.pts[-1] if self.pts else None
         if self.ortho_on and base is not None and self.tool not in ("RECT", "BOX") and not height:
             d = sub(w, base)
-            i = max(range(3), key=lambda k: abs(d[k]))
-            w = tuple(base[k] + (d[k] if k == i else 0.0) for k in range(3))
+            axes = (u, v, n)
+            k = max(range(3), key=lambda i: abs(dot(d, axes[i])))
+            w = add(base, mul(axes[k], dot(d, axes[k])))
         return w
 
     def height_ref(self):
@@ -791,6 +1016,7 @@ class Canvas(QWidget):
                 else:
                     self.apply_height(h)
             else:
+                self.hover = self.face_under(pos) if self.ducs_active() else None
                 self.add_point(self.compute_cursor(pos))
             return
         idx = self.pick(pos)
@@ -817,6 +1043,7 @@ class Canvas(QWidget):
                 self.view_name = "Orbite"
                 self.update_view()
         self.mouse, self.mouse_in = pos, True
+        self.hover = self.face_under(pos) if (self.ducs_active() and not self.drag) else None
         self.cursor_w = self.compute_cursor(pos)
         if self.box_start is not None:
             self.box_end = pos
@@ -840,7 +1067,7 @@ class Canvas(QWidget):
                     continue
                 bb = QRectF(QPointF(min(p.x() for p in pts), min(p.y() for p in pts)),
                             QPointF(max(p.x() for p in pts), max(p.y() for p in pts)))
-                hit = rect.intersects(bb) or rect.contains(bb) if crossing else rect.contains(bb)
+                hit = (rect.intersects(bb) or rect.contains(bb)) if crossing else rect.contains(bb)
                 if hit:
                     (self.selection.discard if shift else self.selection.add)(i)
         elif not shift:
@@ -851,6 +1078,7 @@ class Canvas(QWidget):
 
     def leaveEvent(self, ev):
         self.mouse_in = False
+        self.hover = None
         self.update()
 
     def wheelEvent(self, ev):
@@ -879,26 +1107,33 @@ class Canvas(QWidget):
             super().keyPressEvent(ev)
 
     # ---------------------------------------------------- sélection
-    def screen_dist(self, e, q):
+    def edge_dist(self, e, q):
         best = 1e18
         for pl in entity_wire(e):
             sp = [self.proj(P) for P in pl]
             for a, b in zip(sp, sp[1:]):
                 best = min(best, seg_dist2d(q, a, b))
-        if self.shaded and e["type"] == "solid" and best > 0:
-            for pts, _ in solid_data(e)[0]:
-                if dot(newell(pts), self.D) > 0 and \
-                        QPolygonF([self.proj(P) for P in pts]).containsPoint(q, Qt.OddEvenFill):
-                    return 0.0
         return best
 
     def pick(self, q):
         best = None
         for i, e in enumerate(self.doc.entities):
-            d = self.screen_dist(e, q)
+            if self.shaded and e["type"] == "solid":
+                continue
+            d = self.edge_dist(e, q)
             if d < 6 and (best is None or d < best[0]):
                 best = (d, i)
-        return best[1] if best else None
+        if best:
+            return best[1]
+        if self.shaded:
+            hit = self.ray_hit(q)
+            if hit is not None:
+                return hit[0]
+            if not HAS_NP:
+                for i, e in enumerate(self.doc.entities):
+                    if e["type"] == "solid" and self.edge_dist(e, q) < 6:
+                        return i
+        return None
 
     def erase_selection(self):
         if not self.selection:
@@ -1003,6 +1238,19 @@ class Canvas(QWidget):
         du, dv = dot(d, u), dot(d, v)
         return [a, add(a, mul(u, du)), add(a, add(mul(u, du), mul(v, dv))), add(a, mul(v, dv))], du, dv
 
+    def capture_plane(self, p):
+        """Fixe le plan de travail au premier point : face survolée (SCU dynamique) ou plan par défaut."""
+        if self.hover is not None:
+            i, r, _ = self.hover
+            n = tuple(solid_data(self.doc.entities[i])["regions"][r]["n"])
+            u, v = basis(n)
+            self.plane = (u, v, n, p)
+            self.win.log("SCU dynamique : dessin sur la face sélectionnée.")
+        else:
+            u, v, n, _ = self.default_plane()
+            self.plane = (u, v, n, p)
+        self.hover = None
+
     def add_point(self, p):
         p = (float(p[0]), float(p[1]), float(p[2]))
         t = self.tool
@@ -1010,10 +1258,8 @@ class Canvas(QWidget):
             self.set_elev(p[2])
             return
         if self.step == 0 and not self.pts and self.plane is None:
-            u, v, n, _ = self.default_plane()
-            self.plane = (u, v, n, p)
+            self.capture_plane(p)
         self.last_point = p
-        n = self.current_plane()[2]
         if t == "LINE":
             if self.pts:
                 self.commit({"type": "line", "p1": list(self.pts[-1]), "p2": list(p)})
@@ -1254,6 +1500,7 @@ class Canvas(QWidget):
             self.win.update_status()
         self.tool, self.step, self.pts, self.vals = None, 0, [], []
         self.plane, self.selecting, self.sub_phase, self.profiles = None, False, 0, []
+        self.hover = None
         if not silent:
             self.win.set_prompt("Commande :")
         self.update()
@@ -1274,23 +1521,29 @@ class Canvas(QWidget):
         return self.elev
 
     def parse_point(self, t):
+        """Absolu : coordonnées générales (SCG). Relatif @ : dans le plan de travail courant."""
         rel = t.startswith("@")
         s = t[1:] if rel else t
         base = self.last_point or (0.0, 0.0, self.elev)
         if rel and not s:
             return base
+        u, v, n, _ = self.current_plane()
+
+        def local(x, y, z=0.0):
+            return add(mul(u, x), add(mul(v, y), mul(n, z)))
         try:
             if "<" in s:
                 d, a = s.split("<")
                 d, a = float(d), math.radians(float(a))
-                v = (d * math.cos(a), d * math.sin(a), 0.0)
-                return add(base, v) if rel else (v[0], v[1], self.work_z())
+                if rel:
+                    return add(base, local(d * math.cos(a), d * math.sin(a)))
+                return (d * math.cos(a), d * math.sin(a), self.work_z())
             if "," in s:
                 parts = [float(x) for x in s.split(",")]
                 if len(parts) == 2:
-                    return add(base, (parts[0], parts[1], 0.0)) if rel else (parts[0], parts[1], self.work_z())
+                    return add(base, local(*parts)) if rel else (parts[0], parts[1], self.work_z())
                 if len(parts) == 3:
-                    return add(base, tuple(parts)) if rel else tuple(parts)
+                    return add(base, local(*parts)) if rel else tuple(parts)
         except ValueError:
             return None
         return None
@@ -1344,8 +1597,11 @@ class Canvas(QWidget):
         else:
             self.win.log(f"Commande inconnue : « {t} ». Tapez AIDE.")
 
+    def all_points(self):
+        return [P for e in self.doc.entities for pl in entity_wire(e) for P in pl]
+
     def zoom_extents(self):
-        pts = [P for e in self.doc.entities for pl in entity_wire(e) for P in pl]
+        pts = self.all_points()
         if not pts:
             self.home()
             self.update()
@@ -1359,38 +1615,14 @@ class Canvas(QWidget):
         self.T = add(C3, add(mul(self.R, cu - dot(C3, self.R)), mul(self.U, cv - dot(C3, self.U))))
         self.update()
 
-    # ---------------------------------------------------- rendu
+    # ---------------------------------------------------- rendu commun
     def layer_color(self, e):
         return QColor(self.doc.layers.get(e.get("layer", "0"), "#ffffff"))
 
-    def paintEvent(self, ev):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.fillRect(self.rect(), BG)
-        if self.grid_on:
-            self.draw_grid(p)
-        self.draw_origin(p)
-        ents = self.doc.entities
-        if self.shaded:
-            self.draw_shaded(p)
-        for i, e in enumerate(ents):
-            if e["type"] == "solid" and self.shaded:
-                continue
-            self.draw_entity(p, e, QPen(self.layer_color(e), 1.0))
-        sel_pen = QPen(SEL_COLOR, 1.6, Qt.DashLine)
-        for i in self.selection | (self.keep if self.tool == "SUB" else set()):
-            if i < len(ents):
-                self.draw_entity(p, ents[i], sel_pen)
-        self.draw_preview(p)
-        self.draw_box(p)
-        if self.mouse_in:
-            self.draw_cursor(p)
-        self.draw_ucs(p)
-        p.end()
-
-    def draw_grid(self, p):
-        if not self.horizontal_view():
-            return
+    def grid_lines(self):
+        """Lignes de grille visibles sur le plan Z = élévation : [(a, b, majeure)]."""
+        if not self.grid_on or not self.horizontal_view():
+            return []
         z = self.elev
         corners = []
         for q in (QPointF(0, 0), QPointF(self.width(), 0), QPointF(0, self.height()),
@@ -1406,13 +1638,15 @@ class Canvas(QWidget):
             step /= 5
         while (x1 - x0) / step > 200 or (y1 - y0) / step > 200:
             step *= 5
-        minor, major = QPen(GRID_MINOR, 1), QPen(GRID_MAJOR, 1)
+        out = []
         for i in range(math.floor(x0 / step), math.ceil(x1 / step) + 1):
-            p.setPen(major if i % 5 == 0 else minor)
-            p.drawLine(self.proj((i * step, y0, z)), self.proj((i * step, y1, z)))
+            out.append(((i * step, y0, z), (i * step, y1, z), i % 5 == 0))
         for j in range(math.floor(y0 / step), math.ceil(y1 / step) + 1):
-            p.setPen(major if j % 5 == 0 else minor)
-            p.drawLine(self.proj((x0, j * step, z)), self.proj((x1, j * step, z)))
+            out.append(((x0, j * step, z), (x1, j * step, z), j % 5 == 0))
+        return out
+
+    def highlighted(self):
+        return self.selection | (self.keep if self.tool == "SUB" else set())
 
     def axis_screen(self, axis, px):
         dx, dy = dot(axis, self.R), -dot(axis, self.U)
@@ -1440,38 +1674,9 @@ class Canvas(QWidget):
                 p.drawLine(o, o + v)
                 p.drawText(o + v * 1.15 + QPointF(-4, 5), lab)
         p.setPen(QColor(170, 180, 190))
-        p.drawText(QPointF(100, self.height() - 12), f"{self.view_name}  ·  {'Ombré' if self.shaded else 'Filaire'}")
-
-    def draw_shaded(self, p):
-        L = norm(add(add(mul(self.D, 0.55), mul(self.U, 0.65)), mul(self.R, -0.35)))
-        items = []
-        for e in self.doc.entities:
-            if e["type"] != "solid":
-                continue
-            col = self.layer_color(e)
-            rgb = (col.red(), col.green(), col.blue())
-            for pts, fe in solid_data(e)[0]:
-                nr = norm(newell(pts))
-                if dot(nr, self.D) <= 1e-9:
-                    continue
-                dep = sum(self.depth(P) for P in pts) / len(pts)
-                k = 0.28 + 0.72 * max(0.0, dot(nr, L))
-                items.append((dep, pts, fe, k, rgb))
-        items.sort(key=lambda it: it[0])
-        edge_pen = QPen(EDGE_COLOR, 1.2)
-        for dep, pts, fe, k, rgb in items:
-            col = QColor(int(rgb[0] * k), int(rgb[1] * k), int(rgb[2] * k))
-            sp = [self.proj(P) for P in pts]
-            p.setPen(QPen(col, 1))
-            p.setBrush(col)
-            p.drawPolygon(QPolygonF(sp))
-            if any(fe):
-                p.setPen(edge_pen)
-                m = len(sp)
-                for j in range(m):
-                    if fe[j]:
-                        p.drawLine(sp[j], sp[(j + 1) % m])
-        p.setBrush(Qt.NoBrush)
+        mode = "OpenGL" if getattr(self, "gl_ok", False) else "logiciel"
+        p.drawText(QPointF(100, self.height() - 12),
+                   f"{self.view_name}  ·  {'Ombré' if self.shaded else 'Filaire'}  ·  rendu {mode}")
 
     def draw_wire(self, p, polylines, pen):
         p.setPen(pen)
@@ -1486,17 +1691,19 @@ class Canvas(QWidget):
         else:
             self.draw_wire(p, entity_wire(e), pen)
 
-    def draw_dim(self, p, e, pen):
+    def draw_dim(self, p, e, pen, lines=True):
         a, b, wn, wl, L = dim_points(e)
         if L == 0:
             return
         p.setPen(pen)
         p.setBrush(Qt.NoBrush)
-        gap, ext = min(1.0, wl), 1.5
-        for q, r in ((tuple(e["p1"]), a), (tuple(e["p2"]), b)):
-            p.drawLine(self.proj(add(q, mul(wn, gap))), self.proj(add(r, mul(wn, ext))))
+        if lines:
+            gap, ext = min(1.0, wl), 1.5
+            for q, r in ((tuple(e["p1"]), a), (tuple(e["p2"]), b)):
+                p.drawLine(self.proj(add(q, mul(wn, gap))), self.proj(add(r, mul(wn, ext))))
         A, B = self.proj(a), self.proj(b)
-        p.drawLine(A, B)
+        if lines:
+            p.drawLine(A, B)
         Ls = math.hypot(B.x() - A.x(), B.y() - A.y())
         if Ls < 1:
             return
@@ -1526,6 +1733,25 @@ class Canvas(QWidget):
         p.drawText(QPointF(-fm.horizontalAdvance(txt) / 2, -fm.descent() - 0.3 * px), txt)
         p.restore()
 
+    def draw_hover(self, p):
+        if self.hover is None:
+            return
+        i, r, _ = self.hover
+        sd = solid_data(self.doc.entities[i])
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(90, 170, 255, 70))
+        for fi in sd["regions"][r]["faces"]:
+            for tri, _ in sd["ftris"][fi]:
+                p.drawPolygon(QPolygonF([self.proj(P) for P in tri]))
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(120, 190, 255), 2))
+        for fi in sd["regions"][r]["faces"]:
+            pts, fe = sd["faces"][fi]
+            m = len(pts)
+            for j in range(m):
+                if fe[j]:
+                    p.drawLine(self.proj(pts[j]), self.proj(pts[(j + 1) % m]))
+
     def draw_preview(self, p):
         if not self.tool or self.selecting:
             return
@@ -1536,7 +1762,7 @@ class Canvas(QWidget):
             h = self.cur_height(self.mouse)
             if h is not None and abs(h) > 1e-9:
                 for s in self.make_solid(h):
-                    wires += build_solid(s)[1]
+                    wires += build_solid(s)["wire"]
                 base, n = self.height_ref()
                 wires.append([base, add(base, mul(n, h))])
             elif t == "BOX":
@@ -1557,7 +1783,7 @@ class Canvas(QWidget):
         elif t == "SPHERE":
             r = dist(self.pts[0], c)
             if r > 1e-9:
-                wires += build_solid({"kind": "sphere", "c": self.pts[0], "r": r})[1]
+                wires += build_solid({"kind": "sphere", "c": self.pts[0], "r": r})["wire"]
         elif t == "DIM":
             if len(self.pts) == 1:
                 wires.append([self.pts[0], c])
@@ -1592,16 +1818,25 @@ class Canvas(QWidget):
     def draw_cursor(self, p):
         working = self.tool and not self.selecting and not self.is_height_step()
         q = self.proj(self.cursor_w) if working else self.mouse
-        if self.pitch > 89.9:
+        if self.plane is not None:
+            u, v, n, _ = self.plane
+            axes = ((u, QColor(230, 90, 90)), (v, QColor(90, 220, 120)), (n, QColor(100, 160, 255)))
+        elif self.hover is not None:
+            n = tuple(solid_data(self.doc.entities[self.hover[0]])["regions"][self.hover[1]]["n"])
+            u, v = basis(n)
+            axes = ((u, QColor(230, 90, 90)), (v, QColor(90, 220, 120)), (n, QColor(100, 160, 255)))
+        else:
+            axes = ((EX, QColor(230, 90, 90)), (EY, QColor(90, 220, 120)), (EZ, QColor(100, 160, 255)))
+        if self.pitch > 89.9 and self.plane is None and self.hover is None:
             p.setPen(QPen(CROSS_COLOR, 1))
             p.drawLine(QPointF(0, q.y()), QPointF(self.width(), q.y()))
             p.drawLine(QPointF(q.x(), 0), QPointF(q.x(), self.height()))
         else:
-            for axis, col in ((EX, QColor(230, 90, 90)), (EY, QColor(90, 220, 120)), (EZ, QColor(100, 160, 255))):
-                v, L = self.axis_screen(axis, 45)
+            for axis, col in axes:
+                vv, L = self.axis_screen(axis, 45)
                 if L > 0.05:
                     p.setPen(QPen(col, 1))
-                    p.drawLine(q - v, q + v)
+                    p.drawLine(q - vv, q + vv)
         if not working:
             p.setPen(QPen(CROSS_COLOR, 1))
             p.drawRect(QRectF(q.x() - 4, q.y() - 4, 8, 8))
@@ -1619,6 +1854,281 @@ class Canvas(QWidget):
             else:
                 p.drawPolygon(QPolygonF([QPointF(s.x(), s.y() - k), QPointF(s.x() + k, s.y()),
                                          QPointF(s.x(), s.y() + k), QPointF(s.x() - k, s.y())]))
+
+    def draw_overlay(self, p, dims_lines):
+        """Éléments 2D dessinés par-dessus la scène."""
+        p.setRenderHint(QPainter.Antialiasing)
+        self.draw_origin(p)
+        sel = self.highlighted()
+        for i, e in enumerate(self.doc.entities):
+            if e["type"] == "dim":
+                col = SEL_COLOR if i in sel else self.layer_color(e)
+                self.draw_dim(p, e, QPen(col, 1.0), lines=dims_lines)
+        self.draw_hover(p)
+        self.draw_preview(p)
+        self.draw_box(p)
+        if self.mouse_in:
+            self.draw_cursor(p)
+        self.draw_ucs(p)
+
+    # ---------------------------------------------------- rendu logiciel (secours)
+    def render_software(self, p):
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), BG)
+        minor, major = QPen(GRID_MINOR, 1), QPen(GRID_MAJOR, 1)
+        for a, b, mj in self.grid_lines():
+            p.setPen(major if mj else minor)
+            p.drawLine(self.proj(a), self.proj(b))
+        ents = self.doc.entities
+        sel = self.highlighted()
+        if self.shaded:
+            self.draw_shaded_soft(p, sel)
+        for i, e in enumerate(ents):
+            if (e["type"] == "solid" and self.shaded) or e["type"] == "dim":
+                continue
+            if i in sel:
+                self.draw_wire(p, entity_wire(e), QPen(SEL_COLOR, 1.6, Qt.DashLine))
+            else:
+                self.draw_wire(p, entity_wire(e), QPen(self.layer_color(e), 1.0))
+        self.draw_overlay(p, dims_lines=True)
+
+    def draw_shaded_soft(self, p, sel):
+        L = norm(add(add(mul(self.D, 0.55), mul(self.U, 0.65)), mul(self.R, -0.35)))
+        items = []
+        for i, e in enumerate(self.doc.entities):
+            if e["type"] != "solid":
+                continue
+            col = self.layer_color(e)
+            if i in sel:
+                col = QColor((col.red() + SEL_COLOR.red()) // 2, (col.green() + SEL_COLOR.green()) // 2,
+                             (col.blue() + SEL_COLOR.blue()) // 2)
+            rgb = (col.red(), col.green(), col.blue())
+            for pts, fe in solid_data(e)["faces"]:
+                nr = norm(newell(pts))
+                if dot(nr, self.D) <= 1e-9:
+                    continue
+                dep = sum(self.depth(P) for P in pts) / len(pts)
+                k = 0.28 + 0.72 * max(0.0, dot(nr, L))
+                items.append((dep, pts, fe, k, rgb))
+        items.sort(key=lambda it: it[0])
+        edge_pen = QPen(EDGE_COLOR, 1.2)
+        for dep, pts, fe, k, rgb in items:
+            col = QColor(int(rgb[0] * k), int(rgb[1] * k), int(rgb[2] * k))
+            sp = [self.proj(P) for P in pts]
+            p.setPen(QPen(col, 1))
+            p.setBrush(col)
+            p.drawPolygon(QPolygonF(sp))
+            if any(fe):
+                p.setPen(edge_pen)
+                m = len(sp)
+                for j in range(m):
+                    if fe[j]:
+                        p.drawLine(sp[j], sp[(j + 1) % m])
+        p.setBrush(Qt.NoBrush)
+
+
+class SoftCanvas(CanvasLogic, QWidget):
+    """Zone 3D dessinée sans carte graphique (secours)."""
+
+    def __init__(self, win):
+        super().__init__()
+        self.gl_ok = False
+        self.init_logic(win)
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        self.render_software(p)
+        p.end()
+
+
+if HAS_GL:
+    class GLCanvas(CanvasLogic, QOpenGLWidget):
+        """Zone 3D affichée par la carte graphique (OpenGL)."""
+
+        def __init__(self, win):
+            super().__init__()
+            fmt = QSurfaceFormat()
+            fmt.setDepthBufferSize(24)
+            fmt.setSamples(4)
+            self.setFormat(fmt)
+            self.gl_ok = False
+            self.gl_info = ""
+            self.init_logic(win)
+            self._buf_key = None
+            self._n_tri = self._n_lin = 0
+            self._center, self._radius = (0.0, 0.0, 0.0), 1.0
+
+        # ---- initialisation
+        def initializeGL(self):
+            try:
+                f = self.context().functions()
+                self.prog_tri = self.make_program(VERT_TRI, FRAG)
+                self.prog_lin = self.make_program(VERT_LINE, FRAG)
+                self.buf_tri = self.make_buffer()
+                self.buf_lin = self.make_buffer()
+                self.buf_grid = self.make_buffer()
+                try:
+                    self.gl_info = f"{f.glGetString(0x1F01)} — OpenGL {f.glGetString(0x1F02)}"
+                except Exception:
+                    self.gl_info = "OpenGL"
+                self.gl_ok = True
+            except Exception as ex:
+                self.gl_ok = False
+                self.gl_info = str(ex)
+
+        def make_program(self, vs, fs):
+            prog = QOpenGLShaderProgram(self)
+            if not (prog.addShaderFromSourceCode(QOpenGLShader.Vertex, vs)
+                    and prog.addShaderFromSourceCode(QOpenGLShader.Fragment, fs) and prog.link()):
+                raise RuntimeError("shaders : " + prog.log())
+            return prog
+
+        def make_buffer(self):
+            b = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
+            b.create()
+            b.setUsagePattern(QOpenGLBuffer.DynamicDraw)
+            return b
+
+        @staticmethod
+        def upload(buf, data):
+            raw = data.tobytes()
+            buf.bind()
+            buf.allocate(raw, len(raw))
+            buf.release()
+
+        # ---- tampons de la scène
+        def build_buffers(self):
+            key = (self.scene_ver, frozenset(self.highlighted()), self.shaded,
+                   tuple(sorted(self.doc.layers.items())))
+            if key == self._buf_key:
+                return
+            self._buf_key = key
+            tri, lin = array("f"), array("f")
+            sel = self.highlighted()
+            selc, edgec = rgbf(SEL_COLOR), rgbf(EDGE_COLOR)
+            lo, hi = [1e18] * 3, [-1e18] * 3
+
+            def grow(P):
+                for k in range(3):
+                    lo[k] = min(lo[k], P[k])
+                    hi[k] = max(hi[k], P[k])
+
+            def seg(a, b, c):
+                lin.extend((a[0], a[1], a[2], c[0], c[1], c[2], b[0], b[1], b[2], c[0], c[1], c[2]))
+
+            for i, e in enumerate(self.doc.entities):
+                col = rgbf(self.layer_color(e))
+                hl = i in sel
+                if e["type"] == "solid":
+                    sd = solid_data(e)
+                    if self.shaded:
+                        fc = tuple(0.5 * a + 0.5 * b for a, b in zip(col, selc)) if hl else col
+                        for tl in sd["ftris"]:
+                            for tri3, ns in tl:
+                                for P, N in zip(tri3, ns):
+                                    tri.extend((P[0], P[1], P[2], N[0], N[1], N[2], fc[0], fc[1], fc[2]))
+                                    grow(P)
+                        ec = selc if hl else edgec
+                        for pts, fe in sd["faces"]:
+                            m = len(pts)
+                            for j in range(m):
+                                if fe[j]:
+                                    seg(pts[j], pts[(j + 1) % m], ec)
+                        continue
+                    wires = sd["wire"]
+                else:
+                    wires = entity_wire(e)
+                c = selc if hl else col
+                for pl in wires:
+                    for a, b in zip(pl, pl[1:]):
+                        seg(a, b, c)
+                        grow(a)
+                        grow(b)
+            self.upload(self.buf_tri, tri)
+            self.upload(self.buf_lin, lin)
+            self._n_tri, self._n_lin = len(tri) // 9, len(lin) // 6
+            if hi[0] >= lo[0]:
+                self._center = tuple((lo[k] + hi[k]) / 2 for k in range(3))
+                self._radius = max(1.0, dist(lo, hi) / 2)
+
+        def mvp(self):
+            w, h = max(self.width(), 1), max(self.height(), 1)
+            a, b = 2 * self.s / w, 2 * self.s / h
+            zr = 2 * (self._radius + dist(self.T, self._center)) + 4 * (w + h) / self.s + 10
+            c = 1.0 / zr
+            R, U, D, T = self.R, self.U, self.D, self.T
+            return QMatrix4x4([a * R[0], a * R[1], a * R[2], -a * dot(R, T),
+                               b * U[0], b * U[1], b * U[2], -b * dot(U, T),
+                               -c * D[0], -c * D[1], -c * D[2], c * dot(D, T),
+                               0.0, 0.0, 0.0, 1.0])
+
+        def draw_buffer(self, f, prog, buf, count, mode, mvp, normals):
+            if count <= 0:
+                return
+            prog.bind()
+            buf.bind()
+            stride = (9 if normals else 6) * 4
+            prog.enableAttributeArray("a_pos")
+            prog.setAttributeBuffer("a_pos", GL_FLOAT, 0, 3, stride)
+            if normals:
+                prog.enableAttributeArray("a_nrm")
+                prog.setAttributeBuffer("a_nrm", GL_FLOAT, 12, 3, stride)
+                prog.enableAttributeArray("a_col")
+                prog.setAttributeBuffer("a_col", GL_FLOAT, 24, 3, stride)
+                L = norm(add(add(mul(self.D, 0.55), mul(self.U, 0.65)), mul(self.R, -0.35)))
+                prog.setUniformValue("u_light", QVector3D(*L))
+            else:
+                prog.enableAttributeArray("a_col")
+                prog.setAttributeBuffer("a_col", GL_FLOAT, 12, 3, stride)
+            prog.setUniformValue("u_mvp", mvp)
+            f.glDrawArrays(mode, 0, count)
+            prog.disableAttributeArray("a_pos")
+            prog.disableAttributeArray("a_col")
+            if normals:
+                prog.disableAttributeArray("a_nrm")
+            buf.release()
+            prog.release()
+
+        def render_gl(self):
+            f = self.context().functions()
+            f.glClearColor(BG.redF(), BG.greenF(), BG.blueF(), 1.0)
+            f.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+            f.glEnable(GL_DEPTH_TEST)
+            f.glDepthFunc(GL_LEQUAL)
+            f.glEnable(GL_MULTISAMPLE)
+            self.build_buffers()
+            mvp = self.mvp()
+            grid = array("f")
+            mn, mj = rgbf(GRID_MINOR), rgbf(GRID_MAJOR)
+            for a, b, major in self.grid_lines():
+                c = mj if major else mn
+                grid.extend((a[0], a[1], a[2], c[0], c[1], c[2], b[0], b[1], b[2], c[0], c[1], c[2]))
+            if grid:
+                self.upload(self.buf_grid, grid)
+                self.draw_buffer(f, self.prog_lin, self.buf_grid, len(grid) // 6, GL_LINES, mvp, False)
+            if self._n_tri:
+                f.glEnable(GL_POLYGON_OFFSET_FILL)
+                f.glPolygonOffset(1.0, 1.0)
+                self.draw_buffer(f, self.prog_tri, self.buf_tri, self._n_tri, GL_TRIANGLES, mvp, True)
+                f.glDisable(GL_POLYGON_OFFSET_FILL)
+            self.draw_buffer(f, self.prog_lin, self.buf_lin, self._n_lin, GL_LINES, mvp, False)
+            f.glDisable(GL_DEPTH_TEST)
+
+        def paintGL(self):
+            p = QPainter(self)
+            if self.gl_ok:
+                p.beginNativePainting()
+                try:
+                    self.render_gl()
+                except Exception as ex:
+                    self.gl_ok = False
+                    self.win.log(f"OpenGL indisponible ({ex}) : passage au rendu logiciel.")
+                p.endNativePainting()
+            if self.gl_ok:
+                self.draw_overlay(p, dims_lines=False)
+            else:
+                self.render_software(p)
+            p.end()
 
 
 # ================================================================ interface
@@ -1644,7 +2154,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.doc = Document()
-        self.canvas = Canvas(self)
+        self.canvas = make_canvas(self)
 
         self.history = QPlainTextEdit()
         self.history.setReadOnly(True)
@@ -1663,6 +2173,7 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(2)
         lay.addWidget(self.canvas, 1)
+        self.vlay = lay
         lay.addWidget(self.history)
         lay.addLayout(row)
         central = QWidget()
@@ -1677,6 +2188,28 @@ class MainWindow(QMainWindow):
         if not HAS_MANIFOLD:
             self.log("Info : pour UNION/SOUSTRACTION/INTERSECTION, installez  pip install numpy manifold3d")
         self.canvas.setFocus()
+        QTimer.singleShot(1200, self.check_gl)
+
+    def check_gl(self):
+        c = self.canvas
+        if isinstance(c, SoftCanvas):
+            self.log("Affichage : rendu logiciel.")
+            return
+        if c.gl_ok:
+            self.log(f"Affichage : carte graphique ({c.gl_info}).")
+            return
+        self.log("OpenGL indisponible sur ce PC : passage au rendu logiciel." +
+                 (f" ({c.gl_info})" if c.gl_info else ""))
+        new = SoftCanvas(self)
+        for attr in ("s", "T", "yaw", "pitch", "view_name", "elev", "grid_on", "snap_on",
+                     "ortho_on", "osnap_on", "ducs_on", "shaded", "_placed"):
+            setattr(new, attr, getattr(c, attr))
+        new.update_view()
+        self.vlay.replaceWidget(c, new)
+        c.hide()
+        c.deleteLater()
+        self.canvas = new
+        new.setFocus()
 
     def act(self, text, slot, shortcut=None, checkable=False, checked=False):
         a = QAction(text, self)
@@ -1708,7 +2241,7 @@ class MainWindow(QMainWindow):
 
         e = mb.addMenu("&Édition")
         e.addAction(self.act("Annuler", self.undo, "Ctrl+Z"))
-        e.addAction(self.act("Effacer la sélection (Suppr)", self.canvas.erase_selection))
+        e.addAction(self.act("Effacer la sélection (Suppr)", lambda: self.canvas.erase_selection()))
         e.addAction(self.act("Tout sélectionner", self.select_all, "Ctrl+A"))
         e.addAction(self.act("Mettre la sélection sur le calque courant", self.selection_to_layer))
 
@@ -1769,7 +2302,7 @@ class MainWindow(QMainWindow):
         za = self.cmd_act("Zoom étendu", "ZOOMEXT")
         v.addAction(za)
         tb2.addAction(za)
-        self.shade_act = self.act("Ombré", self.set_shaded, "F6", True, True)
+        self.shade_act = self.act("Ombré", self.set_shaded, "F5", True, True)
         v.addAction(self.shade_act)
         tb2.addAction(self.shade_act)
 
@@ -1778,6 +2311,7 @@ class MainWindow(QMainWindow):
 
         self.toggles = {
             "osnap": self.act("ACCROBJ", lambda on: self.toggle("osnap_on", on), "F3", True, True),
+            "ducs": self.act("SCUD", lambda on: self.toggle("ducs_on", on), "F6", True, True),
             "grid": self.act("GRILLE", lambda on: self.toggle("grid_on", on), "F7", True, True),
             "ortho": self.act("ORTHO", lambda on: self.toggle("ortho_on", on), "F8", True, False),
             "snap": self.act("RESOL", lambda on: self.toggle("snap_on", on), "F9", True, False),
@@ -1790,7 +2324,7 @@ class MainWindow(QMainWindow):
         self.coord_label = QLabel()
         self.coord_label.setMinimumWidth(420)
         sb.addWidget(self.coord_label)
-        for key in ("snap", "grid", "ortho", "osnap"):
+        for key in ("snap", "grid", "ortho", "osnap", "ducs"):
             b = QToolButton()
             b.setDefaultAction(self.toggles[key])
             sb.addPermanentWidget(b)
@@ -1801,7 +2335,9 @@ class MainWindow(QMainWindow):
 
     def toggle(self, attr, value):
         setattr(self.canvas, attr, value)
-        self.log(f"<{attr.replace('_on', '').upper()} {'activé' if value else 'désactivé'}>")
+        label = {"osnap_on": "Accrochage objet", "grid_on": "Grille", "ortho_on": "Ortho",
+                 "snap_on": "Résolution", "ducs_on": "SCU dynamique"}[attr]
+        self.log(f"<{label} {'activé' if value else 'désactivé'}>")
         self.canvas.update()
 
     def run(self, cmd):
@@ -1829,7 +2365,7 @@ class MainWindow(QMainWindow):
     def changed(self):
         self.doc.dirty = True
         self.update_title()
-        self.canvas.update()
+        self.canvas.scene_changed()
 
     def update_title(self):
         name = self.doc.path.replace("\\", "/").split("/")[-1] if self.doc.path else "Sans titre"
@@ -1905,6 +2441,7 @@ class MainWindow(QMainWindow):
             self.canvas.end_tool()
             self.refresh_layers()
             self.update_title()
+            self.canvas.scene_changed()
             self.canvas.zoom_extents()
 
     def open_file(self):
@@ -1921,6 +2458,7 @@ class MainWindow(QMainWindow):
         self.canvas.selection.clear()
         self.refresh_layers()
         self.update_title()
+        self.canvas.scene_changed()
         self.canvas.zoom_extents()
         self.log(f"Ouvert : {path}")
 
@@ -1975,6 +2513,12 @@ class MainWindow(QMainWindow):
             ev.accept()
         else:
             ev.ignore()
+
+
+def make_canvas(win):
+    if HAS_GL and "--logiciel" not in sys.argv:
+        return GLCanvas(win)
+    return SoftCanvas(win)
 
 
 def main():

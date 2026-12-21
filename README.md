@@ -15,6 +15,10 @@ cliquez sur « Informations complémentaires » puis « Exécuter quand même »
 - **Dessin 2D** : ligne, polyligne, rectangle, cercle, cote
 - **Modification** : déplacer, copier, rotation, effacer, annuler
 - **Vues** : dessus, face, droite, iso SE/SO, orbite, rendu ombré ou filaire
+- **Affichage par la carte graphique (OpenGL)** : faces cachées exactes, ombrage lisse ;
+  bascule automatique en rendu logiciel si OpenGL n'est pas disponible (ou `--logiciel`)
+- **SCU dynamique (F6)** : survolez une face plane d'un solide pour dessiner directement dessus
+  (boîte, cylindre, cône, rectangle, cercle, ligne…), la hauteur part perpendiculairement à la face
 - Ligne de commande façon AutoCAD, accrochages aux objets, ortho, grille, calques
 - Fichiers `.mcad`, export **DXF** (3D) et **STL** (impression 3D)
 
