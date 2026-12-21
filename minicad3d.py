@@ -21,13 +21,13 @@ import json
 import math
 
 from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, QDate
-from PySide6.QtGui import (QPainter, QPen, QColor, QFont, QPolygonF, QAction,
+from PySide6.QtGui import (QPainter, QPen, QColor, QFont, QFontMetricsF, QPolygonF, QAction,
                            QKeySequence, QPixmap, QIcon, QPalette)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                                QHBoxLayout, QLineEdit, QPlainTextEdit, QLabel,
                                QToolBar, QComboBox, QFileDialog, QMessageBox,
                                QInputDialog, QColorDialog, QToolButton, QDialog,
-                               QFormLayout, QCheckBox, QPushButton)
+                               QFormLayout, QCheckBox, QPushButton, QGridLayout)
 
 from array import array
 
@@ -989,16 +989,66 @@ def export_dxf(doc, path):
         f.write("\n".join(out) + "\n")
 
 
+# ---------------------------------------------------------------- DWG (ODA File Converter, optionnel)
+
+ODA_URL = "https://www.opendesign.com/guestfiles/oda_file_converter"
+ODA_DEFAULT = r"C:\Program Files\ODA\ODAFileConverter\ODAFileConverter.exe"
+
+
+def settings():
+    from PySide6.QtCore import QSettings
+    return QSettings("MiniCAD", "MiniCAD3D")
+
+
+def dwg_config():
+    """(activé, chemin du convertisseur) tels qu'enregistrés dans les options."""
+    st = settings()
+    enabled = str(st.value("dwg/enabled", "false")).lower() == "true"
+    path = str(st.value("dwg/odafc_path", "") or "")
+    if not path:
+        import glob
+        found = sorted(glob.glob(r"C:\Program Files\ODA\ODAFileConverter*\ODAFileConverter.exe"))
+        path = found[-1] if found else (ODA_DEFAULT if sys.platform == "win32" else "")
+    return enabled, path
+
+
+def odafc_ready():
+    """Prépare ezdxf pour l'ODA File Converter. Renvoie (module odafc, None) ou (None, message d'erreur)."""
+    enabled, path = dwg_config()
+    if not enabled:
+        return None, ("La prise en charge du DWG est désactivée.\n\nActivez-la dans Fichier > Options DWG, "
+                      "uniquement si votre entreprise a le droit d'utiliser l'ODA File Converter.")
+    try:
+        import ezdxf
+        from ezdxf.addons import odafc
+    except ImportError:
+        return None, "Le module ezdxf est nécessaire :\n  pip install ezdxf"
+    if path:
+        key = "win_exec_path" if sys.platform == "win32" else "unix_exec_path"
+        ezdxf.options.set("odafc-addon", key, path)
+    if not odafc.is_installed():
+        return None, ("ODA File Converter introuvable" + (f" :\n{path}" if path else ".") +
+                      f"\n\nInstallez-le ({ODA_URL}) puis indiquez son emplacement dans Fichier > Options DWG.")
+    return odafc, None
+
+
 def import_dxf_file(doc, path):
-    """Ajoute au dessin les objets d'un fichier DXF. Renvoie (nombre, ignorés, calques ajoutés)."""
+    """Ajoute au dessin les objets d'un fichier DXF ou DWG. Renvoie (nombre, ignorés, calques ajoutés)."""
     import ezdxf
     from ezdxf import path as dxfpath, recover
     from ezdxf.colors import aci2rgb
-    try:
-        dxf = ezdxf.readfile(path)
-    except Exception:
-        dxf, _ = recover.readfile(path)
+    if path.lower().endswith(".dwg"):
+        odafc, err = odafc_ready()
+        if odafc is None:
+            raise RuntimeError(err)
+        dxf = odafc.readfile(path)
+    else:
+        try:
+            dxf = ezdxf.readfile(path)
+        except Exception:
+            dxf, _ = recover.readfile(path)
     new, skipped, added_layers = [], {}, 0
+    faces3d = {}
     before = doc.state()
 
     def layer_of(ent):
@@ -1025,6 +1075,13 @@ def import_dxf_file(doc, path):
     def handle(ent, depth=0):
         t = ent.dxftype()
         try:
+            if t == "3DFACE":
+                vs = [v3(ent.dxf.get(k)) for k in ("vtx0", "vtx1", "vtx2", "vtx3")]
+                tris = faces3d.setdefault(layer_of(ent), [])
+                tris.append(vs[:3])
+                if dist(tuple(vs[3]), tuple(vs[2])) > 1e-9:
+                    tris.append([vs[0], vs[2], vs[3]])
+                return
             if t == "INSERT" and depth < 8:
                 for sub_ent in ent.virtual_entities():
                     handle(sub_ent, depth + 1)
@@ -1059,10 +1116,67 @@ def import_dxf_file(doc, path):
 
     for ent in dxf.modelspace():
         handle(ent)
+    for layer, tris in faces3d.items():
+        solid = faces_to_solid(tris)
+        if solid is not None:
+            solid["layer"] = layer
+            new.append(solid)
+        else:
+            skipped["3DFACE"] = skipped.get("3DFACE", 0) + len(tris)
     if new:
         doc.undo_stack.append(before)
         doc.entities.extend(new)
     return len(new), skipped, added_layers
+
+
+def faces_to_solid(tris):
+    """Faces 3D d'un calque → solide, si elles forment un volume fermé (sinon None)."""
+    if not HAS_MANIFOLD:
+        return None
+    V, T, idx = [], [], {}
+    for tri in tris:
+        ids = []
+        for P in tri:
+            k = (round(P[0], 6), round(P[1], 6), round(P[2], 6))
+            if k not in idx:
+                idx[k] = len(V)
+                V.append(P)
+            ids.append(idx[k])
+        if len(set(ids)) == 3:
+            T.append(ids)
+    if len(T) < 4:
+        return None
+    try:
+        m = Manifold(Mesh(vert_properties=np.array(V, dtype=np.float32), tri_verts=np.array(T, dtype=np.uint32)))
+        if m.status().name != "NoError" or m.is_empty():
+            return None
+        if m.volume() < 0:
+            return None
+        return from_manifold(m)
+    except Exception:
+        return None
+
+
+def export_dwg_file(doc, path):
+    """Exporte le dessin en DWG (AutoCAD 2018) via l'ODA File Converter."""
+    import ezdxf
+    import tempfile
+    import os
+    odafc, err = odafc_ready()
+    if odafc is None:
+        raise RuntimeError(err)
+    fd, tmp = tempfile.mkstemp(suffix=".dxf")
+    os.close(fd)
+    try:
+        export_dxf(doc, tmp)
+        odafc.export_dwg(ezdxf.readfile(tmp), path, version="R2018", replace=True)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    if not os.path.exists(path):
+        raise RuntimeError("le convertisseur n'a pas produit de fichier DWG")
 
 
 def export_stl(doc, path):
@@ -3239,39 +3353,99 @@ def mm_text(p, x, y, txt, size, align=Qt.AlignLeft | Qt.AlignBaseline, bold=Fals
     p.restore()
 
 
-def mm_dim(p, a, b, off, value, ext_dir):
-    """Cote linéaire entre a et b (mm papier), ligne de cote décalée de `off` selon ext_dir."""
-    ax, ay = a
-    bx, by = b
-    ex, ey = ext_dir
-    A = (ax + ex * off, ay + ey * off)
-    B = (bx + ex * off, by + ey * off)
-    p.setPen(QPen(QColor(0, 0, 0), 0.18))
-    for (px_, py_), (qx, qy) in ((a, A), (b, B)):
-        p.drawLine(QPointF(px_ + ex * 1.0, py_ + ey * 1.0), QPointF(qx + ex * 2.0, qy + ey * 2.0))
-    p.drawLine(QPointF(*A), QPointF(*B))
-    L = math.hypot(B[0] - A[0], B[1] - A[1])
-    if L < 1e-6:
-        return
-    ux, uy = (B[0] - A[0]) / L, (B[1] - A[1]) / L
-    p.setBrush(QColor(0, 0, 0))
-    p.setPen(Qt.NoPen)
-    for (tx_, ty_), sgn in ((A, 1), (B, -1)):
-        vx, vy, s_, w_ = ux * sgn, uy * sgn, 3.0, 0.9
-        p.drawPolygon(QPolygonF([QPointF(tx_, ty_),
-                                 QPointF(tx_ + vx * s_ - vy * w_, ty_ + vy * s_ + vx * w_),
-                                 QPointF(tx_ + vx * s_ + vy * w_, ty_ + vy * s_ - vx * w_)]))
-    p.setBrush(Qt.NoBrush)
-    p.setPen(QPen(QColor(0, 0, 0), 0.18))
-    ang = math.degrees(math.atan2(uy, ux))
-    if ang > 90.001 or ang < -90.001:
-        ang += 180
-    mx, my = (A[0] + B[0]) / 2, (A[1] + B[1]) / 2
-    mm_text(p, mx + ex * 1.2, my + ey * 1.2, fmt_len(value), 3.5, Qt.AlignHCenter, angle=ang)
+DIM_STYLE = {"h": 3.5, "dec": 2, "sep": ",", "arrow": 3.0}
+DIM_RED = QColor(220, 30, 30)
+_dim_color = [QColor(0, 0, 0)]
 
 
-def mm_arrow(p, tip, frm, size=3.0):
+def dim_color():
+    return _dim_color[0]
+
+
+def fmt_dim(v, signed=False):
+    """Valeur de cote selon le style : décimales, zéros inutiles retirés, virgule ou point."""
+    dec = int(DIM_STYLE.get("dec", 2))
+    s = f"{v:+.{dec}f}" if signed else f"{v:.{dec}f}"
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    if s in ("-0", "+0", ""):
+        s = "0"
+    return s.replace(".", DIM_STYLE.get("sep", ","))
+
+
+def dim_parts(d, value, auto=""):
+    """Texte d'une cote : (préfixe + valeur, tolérance, suffixe).
+    Tolérance : None, ("inline", texte) ou ("stack", écart sup., écart inf.)."""
+    d = d or {}
+    num = auto + fmt_dim(value)
+    if d.get("txt"):
+        num = d["txt"].replace("<>", num)
+    main = d.get("pre", "") + num
+    tol = d.get("tol") or {}
+    kind, out = tol.get("type", "none"), None
+    if kind == "sym":
+        out = ("inline", "±" + fmt_dim(abs(tol.get("up", 0.0))))
+    elif kind == "dev":
+        out = ("stack", fmt_dim(tol.get("up", 0.0), signed=tol.get("up", 0.0) != 0),
+               fmt_dim(tol.get("low", 0.0), signed=tol.get("low", 0.0) != 0))
+    elif kind == "fit" and tol.get("fit"):
+        main += " " + tol["fit"]
+    return main, out, d.get("suf", "")
+
+
+def _font(size, bold=False):
+    f = QFont("Arial")
+    f.setPixelSize(max(1, int(round(size * 10 / 0.72))))
+    f.setBold(bold)
+    return f
+
+
+def text_w(txt, size):
+    return QFontMetricsF(_font(size)).horizontalAdvance(txt) / 10.0 if txt else 0.0
+
+
+def label_width(parts):
+    main, tol, suf = parts
+    h = DIM_STYLE["h"]
+    w = text_w(main, h)
+    if tol:
+        w += 0.6 + (text_w(tol[1], h) if tol[0] == "inline" else max(text_w(tol[1], h * 0.7), text_w(tol[2], h * 0.7)))
+    if suf:
+        w += 0.4 + text_w(suf, h)
+    return w
+
+
+def draw_label(p, x, y, ang, parts, center=True):
+    """Dessine le texte d'une cote (ligne de base en x, y), tolérances superposées comprises."""
+    main, tol, suf = parts
+    h, hs = DIM_STYLE["h"], DIM_STYLE["h"] * 0.7
+    total = label_width(parts)
+    p.save()
+    p.translate(x, y)
+    if ang:
+        p.rotate(ang)
+    p.setPen(QPen(dim_color(), 0.18))
+    xx = -total / 2 if center else 0.0
+    mm_text(p, xx, 0, main, h)
+    xx += text_w(main, h)
+    if tol:
+        xx += 0.6
+        if tol[0] == "inline":
+            mm_text(p, xx, 0, tol[1], h)
+            xx += text_w(tol[1], h)
+        else:
+            mm_text(p, xx, -h * 0.5, tol[1], hs)
+            mm_text(p, xx, 0, tol[2], hs)
+            xx += max(text_w(tol[1], hs), text_w(tol[2], hs))
+    if suf:
+        mm_text(p, xx + 0.4, 0, suf, h)
+    p.restore()
+    return total
+
+
+def mm_arrow(p, tip, frm, size=None):
     """Flèche pleine dont la pointe est en `tip`, orientée depuis `frm`."""
+    size = size or DIM_STYLE["arrow"]
     dx, dy = tip[0] - frm[0], tip[1] - frm[1]
     L = math.hypot(dx, dy)
     if L < 1e-9:
@@ -3279,10 +3453,14 @@ def mm_arrow(p, tip, frm, size=3.0):
     ux, uy = dx / L, dy / L
     w = size * 0.3
     p.setPen(Qt.NoPen)
-    p.setBrush(QColor(0, 0, 0))
+    p.setBrush(dim_color())
     p.drawPolygon(QPolygonF([QPointF(*tip), QPointF(tip[0] - ux * size - uy * w, tip[1] - uy * size + ux * w),
                              QPointF(tip[0] - ux * size + uy * w, tip[1] - uy * size - ux * w)]))
     p.setBrush(Qt.NoBrush)
+
+
+def thin_pen():
+    return QPen(dim_color(), 0.18)
 
 
 def text_angle(A, B):
@@ -3290,6 +3468,23 @@ def text_angle(A, B):
     if ang > 90.001 or ang < -90.001:
         ang += 180
     return ang
+
+
+def mm_dim(p, a, b, off, value, ext_dir):
+    """Cote d'encombrement entre a et b (mm papier), ligne de cote décalée de `off` selon ext_dir."""
+    ex, ey = ext_dir
+    A = (a[0] + ex * off, a[1] + ey * off)
+    B = (b[0] + ex * off, b[1] + ey * off)
+    p.setPen(thin_pen())
+    for (px_, py_), (qx, qy) in ((a, A), (b, B)):
+        p.drawLine(QPointF(px_ + ex * 1.0, py_ + ey * 1.0), QPointF(qx + ex * 2.0, qy + ey * 2.0))
+    p.drawLine(QPointF(*A), QPointF(*B))
+    if math.hypot(B[0] - A[0], B[1] - A[1]) < 1e-6:
+        return
+    mid = ((A[0] + B[0]) / 2, (A[1] + B[1]) / 2)
+    mm_arrow(p, A, mid)
+    mm_arrow(p, B, mid)
+    draw_label(p, mid[0] + ex * 1.2, mid[1] + ey * 1.2, text_angle(A, B), dim_parts(None, value))
 
 
 def lin_orient(p1, p2, pos):
@@ -3325,10 +3520,9 @@ def lin_paper(P1, P2, POS, o):
     return (P1[0] + nx * dd, P1[1] + ny * dd), (P2[0] + nx * dd, P2[1] + ny * dd)
 
 
-def draw_lin_dim(p, P1, P2, POS, o, value):
+def draw_lin_dim(p, P1, P2, POS, o, value, d=None):
     A, B = lin_paper(P1, P2, POS, o)
-    thin = QPen(QColor(0, 0, 0), 0.18)
-    p.setPen(thin)
+    p.setPen(thin_pen())
     for Pt, F in ((P1, A), (P2, B)):
         dx, dy = F[0] - Pt[0], F[1] - Pt[1]
         L = math.hypot(dx, dy)
@@ -3339,10 +3533,9 @@ def draw_lin_dim(p, P1, P2, POS, o, value):
     mid = ((A[0] + B[0]) / 2, (A[1] + B[1]) / 2)
     mm_arrow(p, A, mid)
     mm_arrow(p, B, mid)
-    p.setPen(thin)
     ang = text_angle(A, B)
     nx, ny = math.sin(math.radians(ang)), -math.cos(math.radians(ang))
-    mm_text(p, mid[0] + nx * 1.2, mid[1] + ny * 1.2, fmt_len(value), 3.5, Qt.AlignHCenter, angle=ang)
+    draw_label(p, mid[0] + nx * 1.2, mid[1] + ny * 1.2, ang, dim_parts(d, value))
 
 
 def dia_paper(C, r, AT):
@@ -3352,37 +3545,35 @@ def dia_paper(C, r, AT):
     return (C[0] - ux * r, C[1] - uy * r), (C[0] + ux * r, C[1] + uy * r), max(L, r)
 
 
-def draw_dia_dim(p, C, r, AT, value):
+def _shoulder(p, END, ux, parts):
+    side = 1 if ux >= 0 else -1
+    sh = label_width(parts) + 2.0
+    p.setPen(thin_pen())
+    p.drawLine(QPointF(*END), QPointF(END[0] + side * sh, END[1]))
+    draw_label(p, END[0] + side * sh / 2, END[1] - 1.2, 0.0, parts)
+
+
+def draw_dia_dim(p, C, r, AT, value, d=None):
     A, B, L = dia_paper(C, r, AT)
     ux, uy = (B[0] - A[0]) / (2 * r), (B[1] - A[1]) / (2 * r)
     END = (C[0] + ux * max(L, r + 4), C[1] + uy * max(L, r + 4))
-    p.setPen(QPen(QColor(0, 0, 0), 0.18))
+    p.setPen(thin_pen())
     p.drawLine(QPointF(*A), QPointF(*END))
     mm_arrow(p, A, C)
     mm_arrow(p, B, C)
-    side = 1 if ux >= 0 else -1
-    txt = "Ø" + fmt_len(value)
-    sh = 3.0 + 2.1 * len(txt)
-    p.setPen(QPen(QColor(0, 0, 0), 0.18))
-    p.drawLine(QPointF(*END), QPointF(END[0] + side * sh, END[1]))
-    mm_text(p, END[0] + side * sh / 2, END[1] - 1.2, txt, 3.5, Qt.AlignHCenter)
+    _shoulder(p, END, ux, dim_parts(d, value, "Ø"))
 
 
-def draw_rad_dim(p, C, r, AT, value):
+def draw_rad_dim(p, C, r, AT, value, d=None):
     dx, dy = AT[0] - C[0], AT[1] - C[1]
     L = math.hypot(dx, dy) or 1e-9
     ux, uy = dx / L, dy / L
     A = (C[0] + ux * r, C[1] + uy * r)
     END = AT if L > r + 2 else (C[0] + ux * (r + 6), C[1] + uy * (r + 6))
-    p.setPen(QPen(QColor(0, 0, 0), 0.18))
+    p.setPen(thin_pen())
     p.drawLine(QPointF(*C), QPointF(*END))
     mm_arrow(p, A, C)
-    side = 1 if ux >= 0 else -1
-    txt = "R" + fmt_len(value)
-    sh = 3.0 + 2.1 * len(txt)
-    p.setPen(QPen(QColor(0, 0, 0), 0.18))
-    p.drawLine(QPointF(*END), QPointF(END[0] + side * sh, END[1]))
-    mm_text(p, END[0] + side * sh / 2, END[1] - 1.2, txt, 3.5, Qt.AlignHCenter)
+    _shoulder(p, END, ux, dim_parts(d, value, "R"))
 
 
 def line_inter(l1, l2):
@@ -3430,18 +3621,17 @@ def ang_paper_points(to_p, O, start, span, R, n=40):
             for i in range(n + 1)]
 
 
-def draw_ang_dim(p, to_p, l1, l2, pos):
+def draw_ang_dim(p, to_p, l1, l2, pos, d=None):
     g = ang_geom(l1, l2, pos)
     if g is None:
         return
     O, start, span, R, value = g
     pts = ang_paper_points(to_p, O, start, span, R)
-    thin = QPen(QColor(0, 0, 0), 0.18)
-    p.setPen(thin)
+    p.setPen(thin_pen())
     p.drawPolyline(QPolygonF([QPointF(*P) for P in pts]))
     mm_arrow(p, pts[0], pts[min(4, len(pts) - 1)])
     mm_arrow(p, pts[-1], pts[max(-5, -len(pts))])
-    p.setPen(thin)
+    p.setPen(thin_pen())
     for line, end in ((l1, pts[0]), (l2, pts[-1])):
         a, b = to_p((line[0], line[1])), to_p((line[2], line[3]))
         near = min((a, b), key=lambda X: math.hypot(X[0] - end[0], X[1] - end[1]))
@@ -3455,8 +3645,9 @@ def draw_ang_dim(p, to_p, l1, l2, pos):
     Op = to_p(O)
     ox, oy = mid[0] - Op[0], mid[1] - Op[1]
     L = math.hypot(ox, oy) or 1e-9
-    tx, ty = mid[0] + ox / L * 3.0, mid[1] + oy / L * 3.0
-    mm_text(p, tx, ty + 1.2, fmt_len(round(value, 2)) + "°", 3.5, Qt.AlignHCenter)
+    parts = dim_parts(d, value)
+    parts = (parts[0] + ("" if (d or {}).get("txt") else "°"), parts[1], parts[2])
+    draw_label(p, mid[0] + ox / L * 3.0, mid[1] + oy / L * 3.0 + 1.2, 0.0, parts)
 
 
 def axis_pen():
@@ -3506,6 +3697,9 @@ def plan_layout(views, sheet, scale_label, show_iso):
 def draw_sheet(p, views, opts):
     """Dessine la feuille complète, peintre en millimètres."""
     lay = plan_layout(views, opts["sheet"], opts["scale"], opts["iso"])
+    DIM_STYLE.update({"h": 3.5, "dec": 2, "sep": ",", "arrow": 3.0})
+    DIM_STYLE.update(opts.get("style") or {})
+    _dim_color[0] = QColor(0, 0, 0)
     W, H = SHEETS[opts["sheet"]]
     p.fillRect(QRectF(0, 0, W, H), QColor(255, 255, 255))
     m = 10.0
@@ -3556,8 +3750,14 @@ def draw_sheet(p, views, opts):
                 mm_dim(p, (ox, oy), (ox2, oy), 8, x1 - x0, (0, -1))
             if key in ("front", "top"):
                 mm_dim(p, (ox, oy2), (ox, oy), 8, y1 - y0, (-1, 0))
-    for d in opts.get("dim_list", []) + ([opts["temp"]] if opts.get("temp") else []):
+    bad = opts.get("bad") or set()
+    for i, d in enumerate(opts.get("dim_list", [])):
+        _dim_color[0] = DIM_RED if i in bad else QColor(0, 0, 0)
         draw_detail_dim(p, views, lay, d)
+    if opts.get("temp"):
+        _dim_color[0] = QColor(30, 110, 220)
+        draw_detail_dim(p, views, lay, opts["temp"])
+    _dim_color[0] = QColor(0, 0, 0)
     # cartouche
     cw, ch = 140.0, lay["cart_h"]
     cx, cy = W - m - cw, H - m - ch
@@ -3625,14 +3825,14 @@ def draw_detail_dim(p, views, lay, d):
         return
     to_p, _ = view_to_paper(views, lay, d["v"])
     if d["t"] == "lin":
-        draw_lin_dim(p, to_p(d["p1"]), to_p(d["p2"]), to_p(d["pos"]), d["o"], lin_value(d))
+        draw_lin_dim(p, to_p(d["p1"]), to_p(d["p2"]), to_p(d["pos"]), d["o"], lin_value(d), d)
     elif d["t"] == "dia":
         C = to_p(d["c"])
-        draw_dia_dim(p, C, d["r"] * lay["k"], to_p(d["at"]), 2 * d["r"])
+        draw_dia_dim(p, C, d["r"] * lay["k"], to_p(d["at"]), 2 * d["r"], d)
     elif d["t"] == "rad":
-        draw_rad_dim(p, to_p(d["c"]), d["r"] * lay["k"], to_p(d["at"]), d["r"])
+        draw_rad_dim(p, to_p(d["c"]), d["r"] * lay["k"], to_p(d["at"]), d["r"], d)
     elif d["t"] == "ang":
-        draw_ang_dim(p, to_p, d["l1"], d["l2"], d["pos"])
+        draw_ang_dim(p, to_p, d["l1"], d["l2"], d["pos"], d)
 
 
 def dim_distance(views, lay, d, Q):
@@ -3723,6 +3923,8 @@ class PlanDialog(QDialog):
         saved = dict(win.doc.plan.get("opts", {}))
         self.dim_list = [dict(d) for d in win.doc.plan.get("dims", [])]
         self.mode, self.pending, self.temp, self.snap_mark = None, [], None, None
+        self.series, self.moving = None, None
+        self.style = dict(saved.get("style") or {"h": 3.5, "dec": 2, "sep": ",", "arrow": 3.0})
         name = win.doc.path.replace("\\", "/").split("/")[-1].rsplit(".", 1)[0] if win.doc.path else ""
         self.title = QLineEdit(name)
         self.author = QLineEdit()
@@ -3751,16 +3953,23 @@ class PlanDialog(QDialog):
         dim_box = QVBoxLayout()
         dim_box.addWidget(QLabel("<b>Cotes de détail</b>"))
         self.mode_btns = {}
-        for key, label in (("lin", "Cote linéaire"), ("dia", "Cote de diamètre"), ("rad", "Cote de rayon"),
-                           ("ang", "Cote d'angle"), ("del", "Supprimer une cote")):
+        grid = QGridLayout()
+        for n, (key, label) in enumerate((("lin", "Linéaire"), ("chain", "En série"), ("base", "En parallèle"),
+                                          ("dia", "Diamètre"), ("rad", "Rayon"), ("ang", "Angle"),
+                                          ("edit", "Modifier / tolérance"), ("move", "Déplacer"),
+                                          ("del", "Supprimer"))):
             b = QPushButton(label)
             b.setCheckable(True)
             b.clicked.connect(lambda on, k=key: self.set_mode(k if on else None))
             self.mode_btns[key] = b
-            dim_box.addWidget(b)
-        b_clear = QPushButton("Effacer toutes les cotes")
+            grid.addWidget(b, n // 2, n % 2)
+        b_style = QPushButton("Style de cote…")
+        b_style.clicked.connect(self.edit_style)
+        b_clear = QPushButton("Effacer toutes")
         b_clear.clicked.connect(self.clear_dims)
-        dim_box.addWidget(b_clear)
+        grid.addWidget(b_style, 5, 0)
+        grid.addWidget(b_clear, 5, 1)
+        dim_box.addLayout(grid)
         self.help = QLabel()
         self.help.setWordWrap(True)
         self.help.setStyleSheet("color: #7fb3e6;")
@@ -3806,9 +4015,11 @@ class PlanDialog(QDialog):
         o = {"sheet": self.sheet.currentText(), "scale": self.scale.currentText(),
              "hidden": self.hidden.isChecked(), "iso": self.iso.isChecked(), "dims": self.dims.isChecked(),
              "axes": self.axes.isChecked(), "labels": self.labels.isChecked(), "title": self.title.text(), "author": self.author.text(),
-             "date": self.date.text(), "dim_list": self.dim_list}
-        if temp and self.temp:
-            o["temp"] = self.temp
+             "date": self.date.text(), "dim_list": self.dim_list, "style": self.style}
+        if temp:
+            if self.temp:
+                o["temp"] = self.temp
+            o["bad"] = self.bad_dims()
         return o
 
     def layout_now(self):
@@ -3817,7 +4028,8 @@ class PlanDialog(QDialog):
 
     def save_plan(self):
         o = self.opts()
-        keep = {k: o[k] for k in ("sheet", "scale", "hidden", "iso", "dims", "axes", "labels", "title", "author")}
+        keep = {k: o[k] for k in ("sheet", "scale", "hidden", "iso", "dims", "axes", "labels", "title", "author",
+                                  "style")}
         self.win.doc.plan = {"opts": keep, "dims": self.dim_list}
         self.win.doc.dirty = True
         self.win.update_title()
@@ -3829,20 +4041,33 @@ class PlanDialog(QDialog):
     # ---- cotes de détail
     HELP = {"lin": "Cliquez le 1er point puis le 2e (accrochage aux extrémités et aux centres), "
                    "puis l'emplacement de la cote. Clic droit : annuler.",
+            "chain": "Cotation en série : 1er point, 2e point, emplacement, puis cliquez les points suivants "
+                     "(chaque cote part de la précédente). Clic droit : terminer.",
+            "base": "Cotation en parallèle : point de référence, 2e point, emplacement, puis les points suivants "
+                    "(toutes les cotes partent de la référence). Clic droit : terminer.",
             "dia": "Cliquez un cercle (dans une vue où il apparaît rond), puis l'emplacement du texte.",
             "rad": "Cliquez un arc (congé, bord arrondi) ou un cercle, puis l'emplacement du texte.",
             "ang": "Cliquez une 1re ligne, puis une 2e, puis l'emplacement de la cote (il choisit l'angle coté).",
+            "edit": "Cliquez une cote pour changer son texte ou ajouter une tolérance (±, écarts, H7…).",
+            "move": "Cliquez une cote, déplacez la souris, puis cliquez pour la poser. Clic droit : annuler.",
             "del": "Cliquez une cote pour la supprimer."}
 
     def set_mode(self, mode):
-        self.mode, self.pending, self.temp = mode, [], None
+        self.cancel_dim()
+        self.mode = mode
         for k, b in self.mode_btns.items():
             b.setChecked(k == mode)
         self.help.setText(self.HELP.get(mode, ""))
         self.preview.update()
 
     def cancel_dim(self):
-        self.pending, self.temp = [], None
+        if self.moving is not None:
+            i, key, backup = self.moving
+            if i < len(self.dim_list):
+                self.dim_list[i][key] = backup
+        self.pending, self.temp, self.series, self.moving = [], None, None, None
+        if self.mode:
+            self.help.setText(self.HELP.get(self.mode, ""))
         self.preview.update()
 
     def clear_dims(self):
@@ -3851,6 +4076,18 @@ class PlanDialog(QDialog):
             self.dim_list = []
             self.cancel_dim()
             self.save_plan()
+            self.refresh()
+
+    def edit_style(self):
+        dlg = DimStyleDialog(self, self.style)
+        if dlg.exec() == QDialog.Accepted:
+            self.style = dlg.values()
+            self.save_plan()
+            self.refresh()
+
+    def bad_dims(self):
+        views = self.views()
+        return {i for i, d in enumerate(self.dim_list) if not dim_ok(views, d)}
 
     def view_at(self, lay, Q, margin=0.0):
         for key in ("front", "top", "left"):
@@ -3868,7 +4105,7 @@ class PlanDialog(QDialog):
         """Point accroché (coordonnées modèle de la vue) le plus proche de Q, à 3 mm près."""
         v = self.views()[key]
         to_p, to_m = view_to_paper(self.views(), lay, key)
-        cands = [(x, y) for x, y, _ in v["circles"]]
+        cands = [(x, y) for x, y, _ in v["circles"]] + [(a[0], a[1]) for a in v.get("arcs", [])]
         for ax, ay, bx, by in v["vis"] + v["hid"]:
             cands += [(ax, ay), (bx, by)]
         best, bd = None, 3.0
@@ -3879,31 +4116,60 @@ class PlanDialog(QDialog):
                 best, bd = c, dd
         return best
 
+    def nearest_dim(self, lay, Q):
+        views = self.views()
+        best = min(range(len(self.dim_list)), key=lambda i: dim_distance(views, lay, self.dim_list[i], Q),
+                   default=None)
+        if best is not None and dim_distance(views, lay, self.dim_list[best], Q) < 3.0:
+            return best
+        return None
+
+    def series_dim(self, pt):
+        """Cote suivante d'une cotation en série ou en parallèle, jusqu'au point `pt`."""
+        s = self.series
+        if s["mode"] == "chain":
+            return {"t": "lin", "v": s["key"], "p1": list(s["last"]), "p2": list(pt), "pos": list(s["pos"]),
+                    "o": s["o"]}
+        pos = list(s["pos"])
+        ax = 1 if s["o"] == "h" else 0
+        pos[ax] += s["dir"] * s["gap"] * s["n"]
+        return {"t": "lin", "v": s["key"], "p1": list(s["base"]), "p2": list(pt), "pos": pos, "o": s["o"]}
+
     def sheet_move(self, Q):
         lay = self.layout_now()
         self.snap_mark = None
         if lay is None or self.mode is None:
             return
-        if self.mode == "lin":
-            key = self.pending[0][0] if self.pending else self.view_at(lay, Q, 4.0)
-            if key and len(self.pending) < 2:
+        views = self.views()
+        if self.moving is not None:
+            i, key, _ = self.moving
+            d = self.dim_list[i]
+            d[key] = list(view_to_paper(views, lay, d["v"])[1](Q))
+        elif self.mode in ("lin", "chain", "base"):
+            key = self.series["key"] if self.series else (
+                self.pending[0][0] if self.pending else self.view_at(lay, Q, 4.0))
+            if key and (len(self.pending) < 2 or self.series):
                 s = self.snap(lay, key, Q)
                 if s is not None:
-                    self.snap_mark = view_to_paper(self.views(), lay, key)[0](s)
-            if len(self.pending) == 2:
+                    self.snap_mark = view_to_paper(views, lay, key)[0](s)
+            if self.series:
+                s = self.snap(lay, key, Q)
+                pt = s if s is not None else view_to_paper(views, lay, key)[1](Q)
+                self.temp = self.series_dim(pt)
+            elif len(self.pending) == 2:
                 key, p1 = self.pending[0]
                 _, p2 = self.pending[1]
-                pos = view_to_paper(self.views(), lay, key)[1](Q)
+                pos = view_to_paper(views, lay, key)[1](Q)
                 self.temp = {"t": "lin", "v": key, "p1": p1, "p2": p2, "pos": list(pos),
                              "o": lin_orient(p1, p2, pos)}
         elif self.mode in ("dia", "rad") and self.pending:
             key, c, r = self.pending[0]
-            at = view_to_paper(self.views(), lay, key)[1](Q)
+            at = view_to_paper(views, lay, key)[1](Q)
             self.temp = {"t": self.mode, "v": key, "c": c, "r": r, "at": list(at)}
         elif self.mode == "ang" and len(self.pending) == 2:
             key, l1 = self.pending[0]
             _, l2 = self.pending[1]
-            pos = view_to_paper(self.views(), lay, key)[1](Q)
+            pos = view_to_paper(views, lay, key)[1](Q)
             self.temp = {"t": "ang", "v": key, "l1": l1, "l2": l2, "pos": list(pos)}
         self.preview.update()
 
@@ -3939,20 +4205,56 @@ class PlanDialog(QDialog):
                 best, bd = [ax, ay, bx, by], dd
         return best
 
+    def add_dim(self, d):
+        self.dim_list.append(d)
+        self.save_plan()
+        self.refresh()
+
     def sheet_click(self, Q):
         lay = self.layout_now()
         if lay is None or self.mode is None:
             return
         views = self.views()
-        if self.mode == "del":
-            best = min(range(len(self.dim_list)), key=lambda i: dim_distance(views, lay, self.dim_list[i], Q),
-                       default=None)
-            if best is not None and dim_distance(views, lay, self.dim_list[best], Q) < 3.0:
-                del self.dim_list[best]
+        if self.moving is not None:
+            self.sheet_move(Q)
+            self.moving = None
+            self.save_plan()
+            self.refresh()
+            self.help.setText(self.HELP["move"])
+            return
+        if self.mode in ("del", "edit", "move"):
+            i = self.nearest_dim(lay, Q)
+            if i is None:
+                self.help.setText("Aucune cote ici : cliquez sur la ligne de cote.")
+                return
+            d = self.dim_list[i]
+            if self.mode == "del":
+                del self.dim_list[i]
                 self.save_plan()
+                self.refresh()
+            elif self.mode == "edit":
+                dlg = DimEditDialog(self, d)
+                if dlg.exec() == QDialog.Accepted:
+                    dlg.apply(d)
+                    self.save_plan()
+                    self.refresh()
+            else:
+                key = "at" if d["t"] in ("dia", "rad") else "pos"
+                self.moving = (i, key, list(d[key]))
+                self.help.setText("Déplacez la souris puis cliquez pour poser la cote (clic droit : annuler).")
             self.preview.update()
             return
-        if self.mode == "lin":
+        if self.mode in ("lin", "chain", "base"):
+            if self.series:
+                s = self.snap(lay, self.series["key"], Q)
+                pt = s if s is not None else view_to_paper(views, lay, self.series["key"])[1](Q)
+                d = self.series_dim(pt)
+                if lin_value(d) < 1e-9:
+                    return
+                self.add_dim(d)
+                self.series["last"] = list(pt)
+                self.series["n"] += 1
+                return
             if len(self.pending) < 2:
                 key = self.pending[0][0] if self.pending else self.view_at(lay, Q, 4.0)
                 if key is None:
@@ -3967,10 +4269,18 @@ class PlanDialog(QDialog):
                                   else "Placez la cote (au-dessus / en dessous : horizontale ; à côté : verticale).")
             else:
                 self.sheet_move(Q)
-                self.dim_list.append(self.temp)
+                d = self.temp
+                self.add_dim(d)
                 self.pending, self.temp = [], None
-                self.help.setText(self.HELP["lin"])
-                self.save_plan()
+                if self.mode in ("chain", "base") and d["o"] in ("h", "v"):
+                    ax = 1 if d["o"] == "h" else 0
+                    sign = 1.0 if d["pos"][ax] >= d["p1"][ax] else -1.0
+                    self.series = {"mode": self.mode, "key": d["v"], "o": d["o"], "pos": list(d["pos"]),
+                                   "base": list(d["p1"]), "last": list(d["p2"]), "n": 1, "dir": sign,
+                                   "gap": 7.0 / lay["k"]}
+                    self.help.setText("Cliquez les points suivants. Clic droit : terminer.")
+                else:
+                    self.help.setText(self.HELP[self.mode])
         elif self.mode in ("dia", "rad"):
             if not self.pending:
                 key = self.view_at(lay, Q, 2.0)
@@ -3985,10 +4295,9 @@ class PlanDialog(QDialog):
                 self.help.setText("Placez maintenant le texte de la cote.")
             else:
                 self.sheet_move(Q)
-                self.dim_list.append(self.temp)
+                self.add_dim(self.temp)
                 self.pending, self.temp = [], None
                 self.help.setText(self.HELP[self.mode])
-                self.save_plan()
         elif self.mode == "ang":
             if len(self.pending) < 2:
                 key = self.pending[0][0] if self.pending else self.view_at(lay, Q, 2.0)
@@ -4007,8 +4316,7 @@ class PlanDialog(QDialog):
             else:
                 self.sheet_move(Q)
                 if self.temp and ang_geom(self.temp["l1"], self.temp["l2"], self.temp["pos"]):
-                    self.dim_list.append(self.temp)
-                    self.save_plan()
+                    self.add_dim(self.temp)
                 self.pending, self.temp = [], None
                 self.help.setText(self.HELP["ang"])
         self.preview.update()
@@ -4021,12 +4329,21 @@ class PlanDialog(QDialog):
             warn = ""
             if self.opts()["scale"] != "Auto" and lay["k"] > lay["fit"] * 1.001:
                 warn = "\n⚠ Cette échelle déborde de la feuille : choisissez une échelle plus petite ou un format plus grand."
+            bad = len(self.bad_dims())
+            if bad:
+                warn += (f"\n⚠ {bad} cote(s) ne correspondent plus à la pièce (en rouge) : "
+                         "déplacez-les, refaites-les ou supprimez-les.")
             self.info.setText(f"Échelle utilisée : {lay['label']}{warn}")
         self.preview.update()
 
     def export_pdf(self):
         if not HAS_PDF:
             QMessageBox.warning(self, APP_NAME, "L'export PDF n'est pas disponible sur cette installation.")
+            return
+        bad = len(self.bad_dims())
+        if bad and QMessageBox.question(
+                self, APP_NAME, f"{bad} cote(s) ne correspondent plus à la pièce (en rouge dans l'aperçu).\n"
+                                "Exporter quand même ?") != QMessageBox.Yes:
             return
         base = self.title.text().strip() or "mise_en_plan"
         path, _ = QFileDialog.getSaveFileName(self, "Exporter en PDF", base + ".pdf", "PDF (*.pdf)")
@@ -4059,6 +4376,162 @@ class PlanDialog(QDialog):
         self.win.log("Mise en plan envoyée à l'imprimante.")
 
 
+class DimEditDialog(QDialog):
+    """Texte et tolérance d'une cote : préfixe, valeur remplacée, suffixe, ±, écarts, ajustement ISO."""
+
+    def __init__(self, parent, d):
+        super().__init__(parent)
+        self.setWindowTitle("Modifier la cote")
+        tol = d.get("tol") or {}
+        form = QFormLayout(self)
+        self.pre = QLineEdit(d.get("pre", ""))
+        self.pre.setPlaceholderText("ex. 4× ")
+        self.txt = QLineEdit(d.get("txt", ""))
+        self.txt.setPlaceholderText("vide = valeur mesurée ; <> = valeur mesurée dans un texte")
+        self.suf = QLineEdit(d.get("suf", ""))
+        self.suf.setPlaceholderText("ex.  prof. 10")
+        self.kind = QComboBox()
+        self.kind.addItems(["Aucune", "Symétrique (±)", "Écarts (sup. / inf.)", "Ajustement ISO (H7, g6…)"])
+        self.kind.setCurrentIndex({"none": 0, "sym": 1, "dev": 2, "fit": 3}.get(tol.get("type", "none"), 0))
+        self.up = QLineEdit(fmt_len(tol.get("up", 0.1)) if "up" in tol else "0.1")
+        self.low = QLineEdit(fmt_len(tol.get("low", -0.1)) if "low" in tol else "-0.1")
+        self.fit = QLineEdit(tol.get("fit", "H7"))
+        form.addRow("Préfixe :", self.pre)
+        form.addRow("Texte :", self.txt)
+        form.addRow("Suffixe :", self.suf)
+        form.addRow("Tolérance :", self.kind)
+        form.addRow("Écart supérieur (ou ±) :", self.up)
+        form.addRow("Écart inférieur :", self.low)
+        form.addRow("Ajustement :", self.fit)
+        btns = QHBoxLayout()
+        ok, cancel = QPushButton("OK"), QPushButton("Annuler")
+        ok.setDefault(True)
+        ok.clicked.connect(self.check_accept)
+        cancel.clicked.connect(self.reject)
+        btns.addStretch(1)
+        btns.addWidget(ok)
+        btns.addWidget(cancel)
+        form.addRow(btns)
+        self.kind.currentIndexChanged.connect(self.update_fields)
+        self.update_fields()
+
+    def update_fields(self):
+        k = self.kind.currentIndex()
+        self.up.setEnabled(k in (1, 2))
+        self.low.setEnabled(k == 2)
+        self.fit.setEnabled(k == 3)
+
+    @staticmethod
+    def num(txt):
+        return float(txt.strip().replace(",", ".").replace("+", ""))
+
+    def check_accept(self):
+        try:
+            if self.kind.currentIndex() in (1, 2):
+                self.num(self.up.text())
+            if self.kind.currentIndex() == 2:
+                self.num(self.low.text())
+        except ValueError:
+            QMessageBox.warning(self, APP_NAME, "Les écarts doivent être des nombres (ex. 0,1 ou -0,05).")
+            return
+        self.accept()
+
+    def apply(self, d):
+        for key, w in (("pre", self.pre), ("txt", self.txt), ("suf", self.suf)):
+            if w.text():
+                d[key] = w.text()
+            else:
+                d.pop(key, None)
+        k = self.kind.currentIndex()
+        if k == 0:
+            d.pop("tol", None)
+        elif k == 1:
+            d["tol"] = {"type": "sym", "up": abs(self.num(self.up.text()))}
+        elif k == 2:
+            d["tol"] = {"type": "dev", "up": self.num(self.up.text()), "low": self.num(self.low.text())}
+        else:
+            d["tol"] = {"type": "fit", "fit": self.fit.text().strip()}
+
+
+class DimStyleDialog(QDialog):
+    """Style de cote : hauteur du texte, décimales, séparateur décimal, taille des flèches."""
+
+    def __init__(self, parent, style):
+        super().__init__(parent)
+        self.setWindowTitle("Style de cote")
+        form = QFormLayout(self)
+        self.h = QComboBox()
+        self.h.setEditable(True)
+        self.h.addItems(["2.5", "3.5", "5"])
+        self.h.setCurrentText(fmt_len(style.get("h", 3.5)))
+        self.dec = QComboBox()
+        self.dec.addItems(["0", "1", "2", "3"])
+        self.dec.setCurrentText(str(int(style.get("dec", 2))))
+        self.sep = QComboBox()
+        self.sep.addItems(["Virgule (12,5)", "Point (12.5)"])
+        self.sep.setCurrentIndex(0 if style.get("sep", ",") == "," else 1)
+        self.arrow = QComboBox()
+        self.arrow.setEditable(True)
+        self.arrow.addItems(["2.5", "3", "3.5"])
+        self.arrow.setCurrentText(fmt_len(style.get("arrow", 3.0)))
+        form.addRow("Hauteur du texte (mm) :", self.h)
+        form.addRow("Décimales au plus :", self.dec)
+        form.addRow("Séparateur décimal :", self.sep)
+        form.addRow("Longueur des flèches (mm) :", self.arrow)
+        btns = QHBoxLayout()
+        ok, cancel = QPushButton("OK"), QPushButton("Annuler")
+        ok.clicked.connect(self.accept)
+        cancel.clicked.connect(self.reject)
+        btns.addStretch(1)
+        btns.addWidget(ok)
+        btns.addWidget(cancel)
+        form.addRow(btns)
+
+    def values(self):
+        def num(txt, default):
+            try:
+                return max(0.5, min(20.0, float(txt.replace(",", "."))))
+            except ValueError:
+                return default
+        return {"h": num(self.h.currentText(), 3.5), "dec": int(self.dec.currentText()),
+                "sep": "," if self.sep.currentIndex() == 0 else ".", "arrow": num(self.arrow.currentText(), 3.0)}
+
+
+def dim_ok(views, d):
+    """La cote s'appuie-t-elle encore sur la géométrie de la vue ?"""
+    v = views.get(d.get("v"))
+    if not v or not v["bbox"]:
+        return False
+    x0, y0, x1, y1 = v["bbox"]
+    tol = max(1e-3 * max(x1 - x0, y1 - y0), 0.02)
+    segs = v["vis"] + v["hid"]
+
+    def on_geom(pt):
+        for cx, cy, _ in v["circles"]:
+            if math.hypot(pt[0] - cx, pt[1] - cy) < tol:
+                return True
+        for a in v.get("arcs", []):
+            if math.hypot(pt[0] - a[0], pt[1] - a[1]) < tol:
+                return True
+        q = QPointF(*pt)
+        return any(seg_dist2d(q, QPointF(ax, ay), QPointF(bx, by)) < tol for ax, ay, bx, by in segs)
+
+    def round_ok(c, r, arcs):
+        items = [(cx, cy, rr) for cx, cy, rr in v["circles"]] + ([(a[0], a[1], a[2]) for a in v.get("arcs", [])]
+                                                                 if arcs else [])
+        return any(math.hypot(c[0] - cx, c[1] - cy) < tol and abs(r - rr) < tol for cx, cy, rr in items)
+    t = d.get("t")
+    if t == "lin":
+        return on_geom(d["p1"]) and on_geom(d["p2"])
+    if t == "dia":
+        return round_ok(d["c"], d["r"], False)
+    if t == "rad":
+        return round_ok(d["c"], d["r"], True)
+    if t == "ang":
+        return all(on_geom(((ln[0] + ln[2]) / 2, (ln[1] + ln[3]) / 2)) for ln in (d["l1"], d["l2"]))
+    return True
+
+
 def write_pdf(path, views, opts):
     W, H = SHEETS[opts["sheet"]]
     writer = QPdfWriter(path)
@@ -4077,6 +4550,71 @@ def write_pdf(path, views, opts):
 
 
 # ================================================================ interface
+
+class DwgOptionsDialog(QDialog):
+    """Active la prise en charge du DWG via l'ODA File Converter, après confirmation du droit d'usage."""
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.setWindowTitle("Options DWG — ODA File Converter")
+        self.setMinimumWidth(560)
+        enabled, path = dwg_config()
+        lay = QVBoxLayout(self)
+        info = QLabel(
+            "Le format DWG d'AutoCAD est lu et écrit grâce à l'<b>ODA File Converter</b>, un logiciel gratuit "
+            "de l'Open Design Alliance à installer séparément "
+            f"(<a href='{ODA_URL}'>page de téléchargement</a>).<br><br>"
+            "<b>Licence :</b> d'après l'Open Design Alliance, les non-membres ne peuvent l'utiliser que pour des "
+            "applications <b>non commerciales</b>. N'activez cette option que si votre entreprise a vérifié "
+            "qu'elle a le droit de l'utiliser (par exemple en étant membre de l'ODA).<br><br>"
+            "Sans cette option, échangez avec AutoCAD en <b>DXF</b> (AutoCAD : Enregistrer sous &gt; DXF).")
+        info.setWordWrap(True)
+        info.setOpenExternalLinks(True)
+        lay.addWidget(info)
+        self.ok_box = QCheckBox("Mon entreprise a le droit d'utiliser l'ODA File Converter : activer le DWG")
+        self.ok_box.setChecked(enabled)
+        lay.addWidget(self.ok_box)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Emplacement :"))
+        self.path = QLineEdit(path)
+        row.addWidget(self.path, 1)
+        browse = QPushButton("Parcourir…")
+        browse.clicked.connect(self.browse)
+        row.addWidget(browse)
+        lay.addLayout(row)
+        self.status = QLabel()
+        lay.addWidget(self.status)
+        btns = QHBoxLayout()
+        b_ok, b_cancel = QPushButton("Enregistrer"), QPushButton("Annuler")
+        b_ok.clicked.connect(self.save)
+        b_cancel.clicked.connect(self.reject)
+        btns.addStretch(1)
+        btns.addWidget(b_ok)
+        btns.addWidget(b_cancel)
+        lay.addLayout(btns)
+        self.path.textChanged.connect(self.check)
+        self.check()
+
+    def browse(self):
+        flt = "ODAFileConverter.exe (ODAFileConverter.exe)" if sys.platform == "win32" else "Tous les fichiers (*)"
+        p, _ = QFileDialog.getOpenFileName(self, "ODA File Converter", self.path.text(), flt)
+        if p:
+            self.path.setText(p)
+
+    def check(self):
+        import os
+        ok = bool(self.path.text()) and os.path.isfile(self.path.text())
+        self.status.setText("✔ Convertisseur trouvé." if ok else "✖ Convertisseur introuvable à cet emplacement.")
+        self.status.setStyleSheet("color: #3a9d4a;" if ok else "color: #d04040;")
+
+    def save(self):
+        st = settings()
+        st.setValue("dwg/enabled", "true" if self.ok_box.isChecked() else "false")
+        st.setValue("dwg/odafc_path", self.path.text().strip())
+        st.sync()
+        self.parent().log("Prise en charge du DWG " + ("activée." if self.ok_box.isChecked() else "désactivée."))
+        self.accept()
+
 
 class CmdLine(QLineEdit):
     def __init__(self, win):
@@ -4180,7 +4718,10 @@ class MainWindow(QMainWindow):
         f.addAction(self.act("Enregistrer sous…", self.save_file_as, "Ctrl+Shift+S"))
         f.addSeparator()
         f.addAction(self.act("Importer un DXF…", self.import_dxf, "Ctrl+I"))
+        f.addAction(self.act("Importer un DWG…", lambda: self.import_dxf(dwg=True)))
         f.addAction(self.act("Exporter en DXF (3D)…", self.export_dxf))
+        f.addAction(self.act("Exporter en DWG…", self.export_dwg))
+        f.addAction(self.act("Options DWG (ODA File Converter)…", self.dwg_options))
         f.addAction(self.act("Exporter en STL (impression 3D)…", self.export_stl))
         f.addSeparator()
         f.addAction(self.act("Mise en plan / PDF / impression…", self.open_plan, "Ctrl+P"))
@@ -4450,22 +4991,33 @@ class MainWindow(QMainWindow):
         PlanDialog(self).exec()
         self.canvas.setFocus()
 
-    def import_dxf(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Importer un DXF", "", "DXF (*.dxf)")
+    def import_dxf(self, dwg=False):
+        if dwg:
+            odafc, err = odafc_ready()
+            if odafc is None:
+                QMessageBox.information(self, APP_NAME, err)
+                return
+            path, _ = QFileDialog.getOpenFileName(self, "Importer un DWG", "", "DWG (*.dwg)")
+        else:
+            path, _ = QFileDialog.getOpenFileName(self, "Importer un DXF", "", "DXF (*.dxf)")
         if not path:
             return
+        kind = "DWG" if path.lower().endswith(".dwg") else "DXF"
+        QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             n, skipped, layers = import_dxf_file(self.doc, path)
         except ImportError:
-            QMessageBox.warning(self, APP_NAME, "L'import DXF nécessite le module ezdxf :\n  pip install ezdxf")
+            QMessageBox.warning(self, APP_NAME, "L'import nécessite le module ezdxf :\n  pip install ezdxf")
             return
         except Exception as ex:
-            QMessageBox.critical(self, APP_NAME, f"Impossible de lire ce DXF :\n{ex}")
+            QMessageBox.critical(self, APP_NAME, f"Impossible de lire ce {kind} :\n{ex}")
             return
+        finally:
+            QApplication.restoreOverrideCursor()
         self.refresh_layers()
         self.changed()
         self.canvas.zoom_extents()
-        msg = f"DXF importé : {n} objet(s)"
+        msg = f"{kind} importé : {n} objet(s)"
         if layers:
             msg += f", {layers} calque(s) ajouté(s)"
         if skipped:
@@ -4483,6 +5035,28 @@ class MainWindow(QMainWindow):
             self.log(f"Exporté en DXF : {path}")
         except Exception as ex:
             QMessageBox.critical(self, APP_NAME, f"Échec de l'export :\n{ex}")
+
+    def export_dwg(self):
+        odafc, err = odafc_ready()
+        if odafc is None:
+            QMessageBox.information(self, APP_NAME, err)
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Exporter en DWG", "dessin.dwg", "DWG (*.dwg)")
+        if not path:
+            return
+        if not path.lower().endswith(".dwg"):
+            path += ".dwg"
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            export_dwg_file(self.doc, path)
+            self.log(f"Exporté en DWG (AutoCAD 2018) : {path}")
+        except Exception as ex:
+            QMessageBox.critical(self, APP_NAME, f"Échec de l'export DWG :\n{ex}")
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def dwg_options(self):
+        DwgOptionsDialog(self).exec()
 
     def export_stl(self):
         path, _ = QFileDialog.getSaveFileName(self, "Exporter en STL", "modele.stl", "STL (*.stl)")
