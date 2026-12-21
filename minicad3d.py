@@ -3294,7 +3294,8 @@ except Exception:
 
 SHEETS = {"A4 paysage": (297.0, 210.0), "A3 paysage": (420.0, 297.0)}
 SCALES = [("10:1", 10.0), ("5:1", 5.0), ("2:1", 2.0), ("1:1", 1.0), ("1:2", 0.5), ("1:5", 0.2),
-          ("1:10", 0.1), ("1:20", 0.05), ("1:50", 0.02), ("1:100", 0.01), ("1:200", 0.005)]
+          ("1:10", 0.1), ("1:20", 0.05), ("1:50", 0.02), ("1:100", 0.01), ("1:200", 0.005),
+          ("1:500", 0.002), ("1:1000", 0.001)]
 DRAW_VIEWS = {"front": (-90.0, 0.0, "VUE DE FACE"), "top": (-90.0, 90.0, "VUE DE DESSUS"),
               "left": (180.0, 0.0, "VUE DE GAUCHE"), "iso": (-45.0, 35.264, "PERSPECTIVE ISOMÉTRIQUE")}
 
@@ -3922,9 +3923,97 @@ def plan_layout(views, sheet, scale_label, show_iso):
     return out
 
 
+def ann_bbox(ann):
+    xs, ys = [], []
+    for e in ann:
+        if e["type"] == "text":
+            pts = text_box(e)
+        else:
+            a, b, *_ = dim_points(e)
+            h = 1.5 * e.get("h", DIM_TEXT_H)
+            mid = mul(add(a, b), 0.5)
+            pts = [a, b, tuple(e["p1"]), tuple(e["p2"]), (mid[0] - h, mid[1] - h, 0), (mid[0] + h, mid[1] + h, 0)]
+        xs += [P[0] for P in pts]
+        ys += [P[1] for P in pts]
+    return (min(xs), min(ys), max(xs), max(ys)) if xs else None
+
+
+def layout_2d(views, opts):
+    """Dessin 2D : la vue de dessus seule, avec les cotes et les textes du dessin, centrée sur la feuille."""
+    gb = views["top"]["bbox"]
+    if gb is None:
+        return None
+    ab = ann_bbox(opts.get("ann") or []) or gb
+    x0, y0, x1, y1 = min(gb[0], ab[0]), min(gb[1], ab[1]), max(gb[2], ab[2]), max(gb[3], ab[3])
+    W, H = SHEETS[opts["sheet"]]
+    m, cart_h = 10.0, 34.0
+    ax, ay, aw, ah = m + 5, m + 5, W - 2 * m - 10, H - 2 * m - cart_h - 10
+    bw, bh = max(x1 - x0, 1e-9), max(y1 - y0, 1e-9)
+    fit = min(aw / bw, ah / bh)
+    if opts["scale"] == "Auto":
+        cands = [sc for sc in SCALES if sc[1] <= fit]
+        label, k = cands[0] if cands else (f"1:{math.ceil(1 / fit)}", 1.0 / math.ceil(1 / fit))
+    else:
+        label, k = next(sc for sc in SCALES if sc[0] == opts["scale"])
+    ox, oy = ax + (aw - bw * k) / 2, ay + (ah - bh * k) / 2
+    return {"mode": "2d", "k": k, "label": label, "W": W, "H": H, "m": m, "cart_h": cart_h, "fit": fit,
+            "place": {"top": (ox + (gb[0] - x0) * k, oy + (y1 - gb[3]) * k)}}
+
+
+def layout_for(views, opts):
+    if opts.get("mode") == "2d":
+        return layout_2d(views, opts)
+    return plan_layout(views, opts["sheet"], opts["scale"], opts["iso"])
+
+
+def draw_model_annotation(p, e, to_p, k):
+    """Dessine sur la feuille une cote ou un texte du dessin (peintre en millimètres)."""
+    black = QColor(0, 0, 0)
+    if e["type"] == "text":
+        size = e["h"] * k
+        if size < 0.2:
+            return
+        lines, _ = text_layout(e)
+        P0 = to_p(e["p"])
+        p.setPen(QPen(black, 0.18))
+        p.save()
+        p.translate(P0[0], P0[1])
+        p.rotate(-e.get("rot", 0.0))
+        for ln, x, y in lines:
+            mm_text(p, x * k, -y * k, ln, size)
+        p.restore()
+        return
+    a, b, wn, wl, L = dim_points(e)
+    if L == 0:
+        return
+    th = e.get("h", DIM_TEXT_H) * k
+    A, B = to_p(a), to_p(b)
+    p.setPen(QPen(black, 0.18))
+    for q, r in ((e["p1"], a), (e["p2"], b)):
+        Q, R_ = to_p(q), to_p(r)
+        dx, dy = R_[0] - Q[0], R_[1] - Q[1]
+        lq = math.hypot(dx, dy)
+        if lq > 1e-6:
+            ux, uy, g = dx / lq, dy / lq, min(0.4 * th, lq)
+            p.drawLine(QPointF(Q[0] + ux * g, Q[1] + uy * g), QPointF(R_[0] + ux * 0.6 * th, R_[1] + uy * 0.6 * th))
+    p.drawLine(QPointF(*A), QPointF(*B))
+    Ls = math.hypot(B[0] - A[0], B[1] - A[1])
+    if Ls < 1e-6:
+        return
+    mid = ((A[0] + B[0]) / 2, (A[1] + B[1]) / 2)
+    size = min(th, Ls / 3)
+    if not e.get("one"):
+        mm_arrow(p, A, mid, size)
+    mm_arrow(p, B, mid, size)
+    p.setPen(QPen(black, 0.18))
+    ang = text_angle(A, B)
+    nx, ny = math.sin(math.radians(ang)), -math.cos(math.radians(ang))
+    mm_text(p, mid[0] + nx * 0.35 * th, mid[1] + ny * 0.35 * th, dim_label(e, L), th, Qt.AlignHCenter, angle=ang)
+
+
 def draw_sheet(p, views, opts):
     """Dessine la feuille complète, peintre en millimètres."""
-    lay = plan_layout(views, opts["sheet"], opts["scale"], opts["iso"])
+    lay = layout_for(views, opts)
     DIM_STYLE.update({"h": 3.5, "dec": 2, "sep": ",", "arrow": 3.0})
     DIM_STYLE.update(opts.get("style") or {})
     _dim_color[0] = QColor(0, 0, 0)
@@ -3957,27 +4046,34 @@ def draw_sheet(p, views, opts):
                        QPointF(ox + (bx - x0) * kk, oy + (y1 - by) * kk))
         return ox, oy, ox + (x1 - x0) * kk, oy + (y1 - y0) * kk
 
-    rects = {}
-    for key in ("front", "top", "left"):
-        ox, oy = lay["place"][key]
-        rects[key] = draw_view(key, ox, oy, k, opts["hidden"])
-        if opts.get("axes", True):
-            draw_center_lines(p, views[key], ox, oy, k)
-        r = rects[key]
-        if opts.get("labels", True):
-            mm_text(p, (r[0] + r[2]) / 2, r[3] + 7, DRAW_VIEWS[key][2], 2.5, Qt.AlignHCenter)
-    if "iso" in lay:
-        ix, iy, ki = lay["iso"]
-        r = draw_view("iso", ix, iy, ki, False)
-        if opts.get("labels", True):
-            mm_text(p, (r[0] + r[2]) / 2, r[3] + 7, DRAW_VIEWS["iso"][2] + " (sans échelle)", 2.5, Qt.AlignHCenter)
-    if opts["dims"]:
-        for key, (ox, oy, ox2, oy2) in rects.items():
-            x0, y0, x1, y1 = views[key]["bbox"]
-            if key in ("front", "left"):
-                mm_dim(p, (ox, oy), (ox2, oy), 8, x1 - x0, (0, -1))
-            if key in ("front", "top"):
-                mm_dim(p, (ox, oy2), (ox, oy), 8, y1 - y0, (-1, 0))
+    if lay.get("mode") == "2d":
+        ox, oy = lay["place"]["top"]
+        draw_view("top", ox, oy, k, opts["hidden"])
+        to_p, _ = view_to_paper(views, lay, "top")
+        for e in opts.get("ann") or []:
+            draw_model_annotation(p, e, to_p, k)
+    else:
+        rects = {}
+        for key in ("front", "top", "left"):
+            ox, oy = lay["place"][key]
+            rects[key] = draw_view(key, ox, oy, k, opts["hidden"])
+            if opts.get("axes", True):
+                draw_center_lines(p, views[key], ox, oy, k)
+            r = rects[key]
+            if opts.get("labels", True):
+                mm_text(p, (r[0] + r[2]) / 2, r[3] + 7, DRAW_VIEWS[key][2], 2.5, Qt.AlignHCenter)
+        if "iso" in lay:
+            ix, iy, ki = lay["iso"]
+            r = draw_view("iso", ix, iy, ki, False)
+            if opts.get("labels", True):
+                mm_text(p, (r[0] + r[2]) / 2, r[3] + 7, DRAW_VIEWS["iso"][2] + " (sans échelle)", 2.5, Qt.AlignHCenter)
+        if opts["dims"]:
+            for key, (ox, oy, ox2, oy2) in rects.items():
+                x0, y0, x1, y1 = views[key]["bbox"]
+                if key in ("front", "left"):
+                    mm_dim(p, (ox, oy), (ox2, oy), 8, x1 - x0, (0, -1))
+                if key in ("front", "top"):
+                    mm_dim(p, (ox, oy2), (ox, oy), 8, y1 - y0, (-1, 0))
     bad = opts.get("bad") or set()
     for i, d in enumerate(opts.get("dim_list", [])):
         _dim_color[0] = DIM_RED if i in bad else QColor(0, 0, 0)
@@ -4157,6 +4253,11 @@ class PlanDialog(QDialog):
         self.title = QLineEdit(name)
         self.author = QLineEdit()
         self.date = QLineEdit(QDate.currentDate().toString("dd/MM/yyyy"))
+        self.content = QComboBox()
+        self.content.addItems(["Pièce 3D : vues normalisées", "Dessin 2D : vue de dessus, cotes et textes"])
+        has_solid = any(e["type"] == "solid" for e in win.doc.entities)
+        self.content.setCurrentIndex(0 if has_solid else 1)
+        form.addRow("Contenu :", self.content)
         form.addRow("Format :", self.sheet)
         form.addRow("Échelle :", self.scale)
         form.addRow(self.hidden)
@@ -4173,6 +4274,8 @@ class PlanDialog(QDialog):
         if saved:
             self.sheet.setCurrentText(saved.get("sheet", self.sheet.currentText()))
             self.scale.setCurrentText(saved.get("scale", "Auto"))
+            if "mode" in saved:
+                self.content.setCurrentIndex(1 if saved["mode"] == "2d" else 0)
             for box, key in ((self.hidden, "hidden"), (self.iso, "iso"), (self.dims, "dims"), (self.axes, "axes"),
                              (self.labels, "labels")):
                 box.setChecked(saved.get(key, box.isChecked()))
@@ -4222,6 +4325,8 @@ class PlanDialog(QDialog):
         lay = QHBoxLayout(self)
         lay.addWidget(lw)
         lay.addWidget(self.preview, 1)
+        self.content.currentIndexChanged.connect(self.content_changed)
+        self.content_changed()
         for wdg in (self.sheet, self.scale):
             wdg.currentIndexChanged.connect(self.refresh)
         for wdg in (self.hidden, self.iso, self.dims, self.axes, self.labels):
@@ -4243,21 +4348,32 @@ class PlanDialog(QDialog):
         o = {"sheet": self.sheet.currentText(), "scale": self.scale.currentText(),
              "hidden": self.hidden.isChecked(), "iso": self.iso.isChecked(), "dims": self.dims.isChecked(),
              "axes": self.axes.isChecked(), "labels": self.labels.isChecked(), "title": self.title.text(), "author": self.author.text(),
-             "date": self.date.text(), "dim_list": self.dim_list, "style": self.style}
+             "date": self.date.text(), "dim_list": self.dim_list, "style": self.style,
+             "mode": "2d" if self.content.currentIndex() == 1 else "3d"}
+        if o["mode"] == "2d":
+            o["ann"] = [e for e in self.win.doc.entities if e["type"] in ("dim", "text")]
         if temp:
             if self.temp:
                 o["temp"] = self.temp
             o["bad"] = self.bad_dims()
         return o
 
+    def content_changed(self):
+        flat = self.content.currentIndex() == 1
+        for box in (self.iso, self.dims, self.axes, self.labels):
+            box.setEnabled(not flat)
+        if hasattr(self, "preview"):
+            self.cancel_dim()
+            self.refresh()
+
     def layout_now(self):
         o = self.opts()
-        return plan_layout(self.views(), o["sheet"], o["scale"], o["iso"])
+        return layout_for(self.views(), o)
 
     def save_plan(self):
         o = self.opts()
         keep = {k: o[k] for k in ("sheet", "scale", "hidden", "iso", "dims", "axes", "labels", "title", "author",
-                                  "style")}
+                                  "style", "mode")}
         self.win.doc.plan = {"opts": keep, "dims": self.dim_list}
         self.win.doc.dirty = True
         self.win.update_title()
@@ -4321,6 +4437,8 @@ class PlanDialog(QDialog):
         for key in ("front", "top", "left"):
             v = self.views()[key]
             if not v["bbox"]:
+                continue
+            if key not in lay["place"]:
                 continue
             ox, oy = lay["place"][key]
             x0, y0, x1, y1 = v["bbox"]
@@ -4550,7 +4668,7 @@ class PlanDialog(QDialog):
         self.preview.update()
 
     def refresh(self):
-        lay = plan_layout(self.views(), self.opts()["sheet"], self.opts()["scale"], self.opts()["iso"])
+        lay = layout_for(self.views(), self.opts())
         if lay is None:
             self.info.setText("Rien à mettre en plan : dessinez d'abord un objet.")
         else:

@@ -32,6 +32,8 @@ cliquez sur « Informations complémentaires » puis « Exécuter quand même »
   modifiables et déplaçables, avec **tolérances** (±, écarts, ajustements H7…), texte libre (« 2× Ø10 »),
   style de cote (hauteur, décimales, virgule) ; les cotes qui ne correspondent plus à la pièce passent en rouge, cartouche, A4/A3, échelle normalisée ; **export PDF** et
   **impression** ; cotes et réglages enregistrés dans le fichier `.mcad`
+- **Impression des plans 2D** : la mise en plan propose aussi un mode « Dessin 2D » qui imprime la vue de dessus
+  avec les cotes et les textes du dessin (par exemple un DXF/DWG importé), à l'échelle, avec cartouche
 - Ligne de commande façon AutoCAD, accrochages aux objets, ortho, grille, calques
 - **DWG** (optionnel) : import et export via l'ODA File Converter, à activer dans *Fichier > Options DWG*
   uniquement si votre entreprise a le droit de l'utiliser (licence ODA : usage non commercial pour les non-membres)
