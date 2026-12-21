@@ -3018,7 +3018,7 @@ def compute_view(doc, yaw, pitch, res=1400):
                 segs += list(zip(pl, pl[1:]))
     circles, axes = view_circles(doc, R, U, D)
     if not segs:
-        return {"vis": [], "hid": [], "bbox": None, "circles": [], "axes": []}
+        return {"vis": [], "hid": [], "bbox": None, "circles": [], "axes": [], "arcs": []}
     Rn, Un, Dn = np.array(R), np.array(U), np.array(D)
     S = np.array(segs, dtype=float)                       # (n, 2, 3)
     pts = S.reshape(-1, 3)
@@ -3032,7 +3032,8 @@ def compute_view(doc, yaw, pitch, res=1400):
     sx, sy, sz = S @ Rn, S @ Un, S @ Dn                   # (n, 2)
     if not tris:
         vis = [(sx[k, 0], sy[k, 0], sx[k, 1], sy[k, 1]) for k in range(len(S))]
-        return {"vis": vis, "hid": hid, "bbox": bbox, "circles": circles, "axes": axes}
+        return {"vis": vis, "hid": hid, "bbox": bbox, "circles": circles, "axes": axes,
+                "arcs": detect_arcs(vis, max(x1 - x0, y1 - y0, 1e-9) / res)}
     pix = max(x1 - x0, y1 - y0, 1e-9) / res
     nx, ny = int((x1 - x0) / pix) + 3, int((y1 - y0) / pix) + 3
     zbuf = np.full((ny, nx), -np.inf)
@@ -3088,8 +3089,105 @@ def compute_view(doc, yaw, pitch, res=1400):
                          ax_ + (bx_ - ax_) * b_t, ay_ + (by_ - ay_) * b_t)
                 (vis if ok[start] else hid).append(piece)
                 start = m
-    return {"vis": merge_pieces(vis, pix), "hid": merge_pieces(hid, pix), "bbox": bbox,
+    vis, hid = merge_pieces(vis, pix), merge_pieces(hid, pix)
+    arcs = detect_arcs(vis, pix)
+    for arc in detect_arcs(hid, pix):
+        if not any(math.hypot(arc[0] - b[0], arc[1] - b[1]) < 2 * pix and abs(arc[2] - b[2]) < 2 * pix
+                   for b in arcs):
+            arcs.append(arc)
+    return {"vis": vis, "hid": hid, "bbox": bbox, "arcs": arcs,
             "circles": circles, "axes": axes}
+
+
+def fit_circle(pts):
+    A = np.array([[2 * x, 2 * y, 1.0] for x, y in pts])
+    b = np.array([x * x + y * y for x, y in pts])
+    (cx, cy, c), *_ = np.linalg.lstsq(A, b, rcond=None)
+    r = math.sqrt(max(c + cx * cx + cy * cy, 0.0))
+    res = max(abs(math.hypot(x - cx, y - cy) - r) for x, y in pts)
+    return cx, cy, r, res
+
+
+def detect_arcs(pieces, pix):
+    """Arcs (congés, bords arrondis) formés par des suites de petits segments : [(cx, cy, r, a0, a1)], a0→a1 sens direct."""
+    q = max(pix, 1e-9) * 2
+    nodes, segs = {}, []
+    for ax, ay, bx, by in pieces:
+        ka, kb = (round(ax / q), round(ay / q)), (round(bx / q), round(by / q))
+        if ka == kb:
+            continue
+        idx = len(segs)
+        segs.append(((ax, ay), (bx, by), ka, kb))
+        nodes.setdefault(ka, []).append(idx)
+        nodes.setdefault(kb, []).append(idx)
+    used, chains = set(), []
+    starts = [k for k, v in nodes.items() if len(v) != 2] + list(nodes)
+    for start in starts:
+        for si in nodes[start]:
+            if si in used:
+                continue
+            pts, cur, s_idx = [], start, si
+            while s_idx is not None and s_idx not in used:
+                used.add(s_idx)
+                a, b, ka, kb = segs[s_idx]
+                if not pts:
+                    pts.append(a if ka == cur else b)
+                nxt_key, nxt_pt = (kb, b) if ka == cur else (ka, a)
+                pts.append(nxt_pt)
+                cur = nxt_key
+                cand = [i for i in nodes.get(cur, []) if i not in used]
+                s_idx = cand[0] if len(nodes.get(cur, [])) == 2 and cand else None
+            if len(pts) >= 4:
+                chains.append(pts)
+    arcs = []
+    for pts in chains:
+        closed = math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < q
+        turns = []
+        for i in range(1, len(pts) - 1):
+            v1 = (pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1])
+            v2 = (pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
+            turns.append(math.atan2(v1[0] * v2[1] - v1[1] * v2[0], v1[0] * v2[0] + v1[1] * v2[1]))
+        lens = [math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]) for k in range(len(pts) - 1)]
+
+        def similar(k):
+            """Les segments k et k+1 ont des longueurs comparables (facettes d'un même arc)."""
+            r_ = lens[k + 1] / max(lens[k], 1e-12)
+            return 0.4 < r_ < 2.5
+
+        def bend_ok(k):
+            return math.radians(0.3) < abs(turns[k]) < math.radians(30) and similar(k)
+        i = 0
+        while i < len(turns):
+            sign = 1 if turns[i] > 0 else -1
+            if not bend_ok(i):
+                i += 1
+                continue
+            j = i
+            while j + 1 < len(turns) and bend_ok(j + 1) and (turns[j + 1] > 0) == (sign > 0):
+                j += 1
+            lo, hi = i, j + 2                       # points pts[lo..hi]
+            while hi - lo >= 3:
+                cx, cy, r, res = fit_circle(pts[lo:hi + 1])
+                if res < 0.005 * r + 2 * pix:
+                    break
+                d_lo = math.hypot(pts[lo + 1][0] - pts[lo][0], pts[lo + 1][1] - pts[lo][1])
+                d_hi = math.hypot(pts[hi][0] - pts[hi - 1][0], pts[hi][1] - pts[hi - 1][1])
+                if d_lo >= d_hi:
+                    lo += 1
+                else:
+                    hi -= 1
+            if hi - lo >= 3:
+                cx, cy, r, res = fit_circle(pts[lo:hi + 1])
+                if res < 0.005 * r + 2 * pix and r > 2 * pix:
+                    a0 = math.atan2(pts[lo][1] - cy, pts[lo][0] - cx)
+                    a1 = math.atan2(pts[hi][1] - cy, pts[hi][0] - cx)
+                    if sign < 0:
+                        a0, a1 = a1, a0
+                    span = (a1 - a0) % (2 * math.pi)
+                    if not (closed and span > math.radians(340)) and span > math.radians(5):
+                        arcs.append((float(cx), float(cy), float(r), a0, a0 + span))
+            i = j + 1
+    return arcs
 
 
 def merge_pieces(pieces, tol):
@@ -3270,6 +3368,97 @@ def draw_dia_dim(p, C, r, AT, value):
     mm_text(p, END[0] + side * sh / 2, END[1] - 1.2, txt, 3.5, Qt.AlignHCenter)
 
 
+def draw_rad_dim(p, C, r, AT, value):
+    dx, dy = AT[0] - C[0], AT[1] - C[1]
+    L = math.hypot(dx, dy) or 1e-9
+    ux, uy = dx / L, dy / L
+    A = (C[0] + ux * r, C[1] + uy * r)
+    END = AT if L > r + 2 else (C[0] + ux * (r + 6), C[1] + uy * (r + 6))
+    p.setPen(QPen(QColor(0, 0, 0), 0.18))
+    p.drawLine(QPointF(*C), QPointF(*END))
+    mm_arrow(p, A, C)
+    side = 1 if ux >= 0 else -1
+    txt = "R" + fmt_len(value)
+    sh = 3.0 + 2.1 * len(txt)
+    p.setPen(QPen(QColor(0, 0, 0), 0.18))
+    p.drawLine(QPointF(*END), QPointF(END[0] + side * sh, END[1]))
+    mm_text(p, END[0] + side * sh / 2, END[1] - 1.2, txt, 3.5, Qt.AlignHCenter)
+
+
+def line_inter(l1, l2):
+    x1, y1, x2, y2 = l1
+    x3, y3, x4, y4 = l2
+    d1, d2 = (x2 - x1, y2 - y1), (x4 - x3, y4 - y3)
+    den = d1[0] * d2[1] - d1[1] * d2[0]
+    L1, L2 = math.hypot(*d1), math.hypot(*d2)
+    if L1 < 1e-12 or L2 < 1e-12 or abs(den) < math.sin(math.radians(0.5)) * L1 * L2:
+        return None
+    t = ((x3 - x1) * d2[1] - (y3 - y1) * d2[0]) / den
+    return (x1 + d1[0] * t, y1 + d1[1] * t), (d1[0] / L1, d1[1] / L1), (d2[0] / L2, d2[1] / L2)
+
+
+def ang_geom(l1, l2, pos):
+    """Sommet, angle de départ, ouverture (sens direct), rayon et valeur (°) d'une cote d'angle."""
+    r = line_inter(l1, l2)
+    if r is None:
+        return None
+    O, d1, d2 = r
+    w = (pos[0] - O[0], pos[1] - O[1])
+    R = math.hypot(*w)
+    if R < 1e-12:
+        return None
+    aw = math.atan2(w[1], w[0])
+    best = None
+    for s1 in (1, -1):
+        for s2 in (1, -1):
+            a1 = math.atan2(s1 * d1[1], s1 * d1[0])
+            a2 = math.atan2(s2 * d2[1], s2 * d2[0])
+            span = (a2 - a1) % (2 * math.pi)
+            start = a1
+            if span > math.pi:
+                start, span = a2, 2 * math.pi - span
+            if (aw - start) % (2 * math.pi) <= span + 1e-9:
+                if best is None or span < best[1]:
+                    best = (start, span)
+    if best is None:
+        return None
+    return O, best[0], best[1], R, math.degrees(best[1])
+
+
+def ang_paper_points(to_p, O, start, span, R, n=40):
+    return [to_p((O[0] + R * math.cos(start + span * i / n), O[1] + R * math.sin(start + span * i / n)))
+            for i in range(n + 1)]
+
+
+def draw_ang_dim(p, to_p, l1, l2, pos):
+    g = ang_geom(l1, l2, pos)
+    if g is None:
+        return
+    O, start, span, R, value = g
+    pts = ang_paper_points(to_p, O, start, span, R)
+    thin = QPen(QColor(0, 0, 0), 0.18)
+    p.setPen(thin)
+    p.drawPolyline(QPolygonF([QPointF(*P) for P in pts]))
+    mm_arrow(p, pts[0], pts[min(4, len(pts) - 1)])
+    mm_arrow(p, pts[-1], pts[max(-5, -len(pts))])
+    p.setPen(thin)
+    for line, end in ((l1, pts[0]), (l2, pts[-1])):
+        a, b = to_p((line[0], line[1])), to_p((line[2], line[3]))
+        near = min((a, b), key=lambda X: math.hypot(X[0] - end[0], X[1] - end[1]))
+        dx, dy = end[0] - near[0], end[1] - near[1]
+        L = math.hypot(dx, dy)
+        on_seg = seg_dist2d(QPointF(*end), QPointF(*a), QPointF(*b)) < 0.5
+        if L > 1.0 and not on_seg:
+            ux, uy = dx / L, dy / L
+            p.drawLine(QPointF(near[0] + ux * 1.0, near[1] + uy * 1.0), QPointF(end[0] + ux * 2.0, end[1] + uy * 2.0))
+    mid = to_p((O[0] + R * math.cos(start + span / 2), O[1] + R * math.sin(start + span / 2)))
+    Op = to_p(O)
+    ox, oy = mid[0] - Op[0], mid[1] - Op[1]
+    L = math.hypot(ox, oy) or 1e-9
+    tx, ty = mid[0] + ox / L * 3.0, mid[1] + oy / L * 3.0
+    mm_text(p, tx, ty + 1.2, fmt_len(round(value, 2)) + "°", 3.5, Qt.AlignHCenter)
+
+
 def axis_pen():
     pen = QPen(QColor(0, 0, 0), 0.18)
     pen.setDashPattern([44.0, 8.0, 3.0, 8.0])
@@ -3440,6 +3629,10 @@ def draw_detail_dim(p, views, lay, d):
     elif d["t"] == "dia":
         C = to_p(d["c"])
         draw_dia_dim(p, C, d["r"] * lay["k"], to_p(d["at"]), 2 * d["r"])
+    elif d["t"] == "rad":
+        draw_rad_dim(p, to_p(d["c"]), d["r"] * lay["k"], to_p(d["at"]), d["r"])
+    elif d["t"] == "ang":
+        draw_ang_dim(p, to_p, d["l1"], d["l2"], d["pos"])
 
 
 def dim_distance(views, lay, d, Q):
@@ -3450,8 +3643,16 @@ def dim_distance(views, lay, d, Q):
     q = QPointF(*Q)
     if d["t"] == "lin":
         A, B = lin_paper(to_p(d["p1"]), to_p(d["p2"]), to_p(d["pos"]), d["o"])
-    else:
+    elif d["t"] == "dia":
         A, B, L = dia_paper(to_p(d["c"]), d["r"] * lay["k"], to_p(d["at"]))
+    elif d["t"] == "rad":
+        A, B = to_p(d["c"]), to_p(d["at"])
+    else:
+        g = ang_geom(d["l1"], d["l2"], d["pos"])
+        if g is None:
+            return 1e9
+        pts = ang_paper_points(to_p, g[0], g[1], g[2], g[3], 20)
+        return min(seg_dist2d(q, QPointF(*a), QPointF(*b)) for a, b in zip(pts, pts[1:]))
     return seg_dist2d(q, QPointF(*A), QPointF(*B))
 
 
@@ -3550,7 +3751,8 @@ class PlanDialog(QDialog):
         dim_box = QVBoxLayout()
         dim_box.addWidget(QLabel("<b>Cotes de détail</b>"))
         self.mode_btns = {}
-        for key, label in (("lin", "Cote linéaire"), ("dia", "Cote de diamètre"), ("del", "Supprimer une cote")):
+        for key, label in (("lin", "Cote linéaire"), ("dia", "Cote de diamètre"), ("rad", "Cote de rayon"),
+                           ("ang", "Cote d'angle"), ("del", "Supprimer une cote")):
             b = QPushButton(label)
             b.setCheckable(True)
             b.clicked.connect(lambda on, k=key: self.set_mode(k if on else None))
@@ -3628,6 +3830,8 @@ class PlanDialog(QDialog):
     HELP = {"lin": "Cliquez le 1er point puis le 2e (accrochage aux extrémités et aux centres), "
                    "puis l'emplacement de la cote. Clic droit : annuler.",
             "dia": "Cliquez un cercle (dans une vue où il apparaît rond), puis l'emplacement du texte.",
+            "rad": "Cliquez un arc (congé, bord arrondi) ou un cercle, puis l'emplacement du texte.",
+            "ang": "Cliquez une 1re ligne, puis une 2e, puis l'emplacement de la cote (il choisit l'angle coté).",
             "del": "Cliquez une cote pour la supprimer."}
 
     def set_mode(self, mode):
@@ -3692,11 +3896,48 @@ class PlanDialog(QDialog):
                 pos = view_to_paper(self.views(), lay, key)[1](Q)
                 self.temp = {"t": "lin", "v": key, "p1": p1, "p2": p2, "pos": list(pos),
                              "o": lin_orient(p1, p2, pos)}
-        elif self.mode == "dia" and self.pending:
+        elif self.mode in ("dia", "rad") and self.pending:
             key, c, r = self.pending[0]
             at = view_to_paper(self.views(), lay, key)[1](Q)
-            self.temp = {"t": "dia", "v": key, "c": c, "r": r, "at": list(at)}
+            self.temp = {"t": self.mode, "v": key, "c": c, "r": r, "at": list(at)}
+        elif self.mode == "ang" and len(self.pending) == 2:
+            key, l1 = self.pending[0]
+            _, l2 = self.pending[1]
+            pos = view_to_paper(self.views(), lay, key)[1](Q)
+            self.temp = {"t": "ang", "v": key, "l1": l1, "l2": l2, "pos": list(pos)}
         self.preview.update()
+
+    def pick_round(self, lay, key, Q, arcs_too):
+        """Cercle ou arc de la vue `key` sous le clic : (centre, rayon) ou None."""
+        v = self.views()[key]
+        to_p, to_m = view_to_paper(self.views(), lay, key)
+        best, bd = None, 2.5
+        for cx, cy, r in v["circles"]:
+            C = to_p((cx, cy))
+            dd = abs(math.hypot(Q[0] - C[0], Q[1] - C[1]) - r * lay["k"])
+            if dd < bd:
+                best, bd = ([cx, cy], r), dd
+        if arcs_too:
+            M_ = to_m(Q)
+            for cx, cy, r, a0, a1 in v.get("arcs", []):
+                C = to_p((cx, cy))
+                dd = abs(math.hypot(Q[0] - C[0], Q[1] - C[1]) - r * lay["k"])
+                a = math.atan2(M_[1] - cy, M_[0] - cx)
+                if dd < bd and (a - a0) % (2 * math.pi) <= (a1 - a0) + math.radians(8):
+                    best, bd = ([cx, cy], r), dd
+        return best
+
+    def pick_line(self, lay, key, Q):
+        to_p, _ = view_to_paper(self.views(), lay, key)
+        best, bd = None, 2.5
+        for ax, ay, bx, by in self.views()[key]["vis"]:
+            A, B = to_p((ax, ay)), to_p((bx, by))
+            if math.hypot(B[0] - A[0], B[1] - A[1]) < 2.0:
+                continue
+            dd = seg_dist2d(QPointF(*Q), QPointF(*A), QPointF(*B))
+            if dd < bd:
+                best, bd = [ax, ay, bx, by], dd
+        return best
 
     def sheet_click(self, Q):
         lay = self.layout_now()
@@ -3730,29 +3971,46 @@ class PlanDialog(QDialog):
                 self.pending, self.temp = [], None
                 self.help.setText(self.HELP["lin"])
                 self.save_plan()
-        elif self.mode == "dia":
+        elif self.mode in ("dia", "rad"):
             if not self.pending:
                 key = self.view_at(lay, Q, 2.0)
                 if key is None:
                     return
-                to_p, to_m = view_to_paper(views, lay, key)
-                best, bd = None, 2.5
-                for cx, cy, r in views[key]["circles"]:
-                    C = to_p((cx, cy))
-                    dd = abs(math.hypot(Q[0] - C[0], Q[1] - C[1]) - r * lay["k"])
-                    if dd < bd:
-                        best, bd = (cx, cy, r), dd
+                best = self.pick_round(lay, key, Q, arcs_too=(self.mode == "rad"))
                 if best is None:
-                    self.help.setText("Aucun cercle ici : cliquez sur le contour d'un cercle vu rond.")
+                    self.help.setText("Rien à coter ici : cliquez sur le contour d'un cercle"
+                                      + (" ou d'un arc." if self.mode == "rad" else " vu rond."))
                     return
-                self.pending = [(key, [best[0], best[1]], best[2])]
+                self.pending = [(key, best[0], best[1])]
                 self.help.setText("Placez maintenant le texte de la cote.")
             else:
                 self.sheet_move(Q)
                 self.dim_list.append(self.temp)
                 self.pending, self.temp = [], None
-                self.help.setText(self.HELP["dia"])
+                self.help.setText(self.HELP[self.mode])
                 self.save_plan()
+        elif self.mode == "ang":
+            if len(self.pending) < 2:
+                key = self.pending[0][0] if self.pending else self.view_at(lay, Q, 2.0)
+                if key is None:
+                    return
+                line = self.pick_line(lay, key, Q)
+                if line is None:
+                    self.help.setText("Cliquez sur une ligne visible de la vue.")
+                    return
+                if self.pending and line_inter(self.pending[0][1], line) is None:
+                    self.help.setText("Ces deux lignes sont parallèles : choisissez-en une autre.")
+                    return
+                self.pending.append((key, line))
+                self.help.setText("Cliquez la 2e ligne." if len(self.pending) == 1
+                                  else "Placez la cote : son emplacement choisit l'angle coté.")
+            else:
+                self.sheet_move(Q)
+                if self.temp and ang_geom(self.temp["l1"], self.temp["l2"], self.temp["pos"]):
+                    self.dim_list.append(self.temp)
+                    self.save_plan()
+                self.pending, self.temp = [], None
+                self.help.setText(self.HELP["ang"])
         self.preview.update()
 
     def refresh(self):

@@ -28,7 +28,7 @@ cliquez sur « Informations complémentaires » puis « Exécuter quand même »
   (boîte, cylindre, cône, rectangle, cercle, ligne…), la hauteur part perpendiculairement à la face
 - **Mise en plan** (`MEP`, Ctrl+P) : vues de face, dessus et gauche (projection européenne) et perspective,
   arêtes cachées en pointillés, traits d'axe automatiques, cotes d'encombrement et **cotes de détail
-  cliquables** (linéaires, diamètres), cartouche, A4/A3, échelle normalisée ; **export PDF** et
+  cliquables** (linéaires, diamètres, rayons, angles), cartouche, A4/A3, échelle normalisée ; **export PDF** et
   **impression** ; cotes et réglages enregistrés dans le fichier `.mcad`
 - Ligne de commande façon AutoCAD, accrochages aux objets, ortho, grille, calques
 - Fichiers `.mcad`, **import DXF** (lignes, polylignes, cercles, arcs, splines, blocs, calques),
