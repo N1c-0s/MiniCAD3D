@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -36,3 +40,16 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/MiniCAD3D.exe
+
+      - name: Mettre à jour la release « Dernière version »
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete derniere-version --cleanup-tag --yes || true
+          gh release create derniere-version dist/MiniCAD3D.exe \
+            --target "$GITHUB_SHA" \
+            --title "MiniCAD 3D — dernière version" \
+            --notes "Compilée automatiquement depuis le dernier envoi sur main : $(git log -1 --pretty=%s)" \
+            --latest

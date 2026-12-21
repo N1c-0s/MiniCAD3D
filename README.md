@@ -4,7 +4,8 @@ Modeleur 3D pour Windows inspiré d'AutoCAD, écrit en Python avec PySide6.
 
 ## Télécharger
 
-La dernière version de **MiniCAD3D.exe** se trouve dans l'onglet [Releases](../../releases).
+La dernière version de **MiniCAD3D.exe** se trouve dans l'onglet [Releases](../../releases), release
+**« MiniCAD 3D — dernière version »** : elle est recompilée et remplacée automatiquement à chaque mise à jour.
 Elle se lance d'un double-clic, sans installer Python. Si Windows affiche « Windows a protégé votre ordinateur »,
 cliquez sur « Informations complémentaires » puis « Exécuter quand même » (le fichier n'est pas signé).
 
@@ -43,5 +44,6 @@ python minicad3d.py
 ## Construire l'exécutable
 
 - **Sur votre PC** : double-cliquez sur `Construire_EXE.bat`.
-- **Automatiquement** : à chaque envoi sur `main`, GitHub Actions compile l'exe (onglet *Actions*, artefact
-  `MiniCAD3D-windows`). Pour publier une version dans *Releases*, créez un tag `v…` (par exemple `v0.2`).
+- **Automatiquement** : à chaque envoi sur `main`, GitHub Actions compile l'exe et met à jour la release
+  « dernière version ». Pour publier en plus une version numérotée, créez une release avec un tag `v…`
+  (par exemple `v0.7.0`) : l'exe y est joint automatiquement.
