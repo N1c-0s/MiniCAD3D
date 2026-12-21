@@ -19,6 +19,8 @@ cliquez sur « Informations complémentaires » puis « Exécuter quand même »
   trous compris ; sur un contour fermé, PT l'extrude directement
 - **Dessin 2D** : ligne, polyligne, rectangle, cercle, cote
 - **Modification** : déplacer, copier, rotation, effacer, annuler
+- **Réseaux** : rectangulaire (`RR`, colonnes × rangées) et polaire (`RP`, éléments répartis sur un cercle
+  ou un arc), par exemple pour des séries de perçages
 - **Vues** : dessus, face, droite, iso SE/SO, orbite, rendu ombré ou filaire
 - **Affichage par la carte graphique (OpenGL)** : faces cachées exactes, ombrage lisse ;
   bascule automatique en rendu logiciel si OpenGL n'est pas disponible (ou `--logiciel`)

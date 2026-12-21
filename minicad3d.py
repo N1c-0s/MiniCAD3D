@@ -92,6 +92,8 @@ COMMANDS = {
     "PT": "PRESSPULL", "PRESSERTIRER": "PRESSPULL", "APPUYERTIRER": "PRESSPULL",
     "RA": "FILLET", "RACCORD": "FILLET", "RACCORDARETE": "FILLET", "CONGE": "FILLET", "CONGÉ": "FILLET",
     "FILLET": "FILLET", "FILLETEDGE": "FILLET",
+    "RESEAURECT": "ARRAYRECT", "RÉSEAURECT": "ARRAYRECT", "RR": "ARRAYRECT", "ARRAYRECT": "ARRAYRECT",
+    "RESEAUPOLAIRE": "ARRAYPOLAR", "RÉSEAUPOLAIRE": "ARRAYPOLAR", "RP": "ARRAYPOLAR", "ARRAYPOLAR": "ARRAYPOLAR",
     "REV": "REVOLVE", "REVOLUTION": "REVOLVE", "RÉVOLUTION": "REVOLVE", "REVOLVE": "REVOLVE",
     "CH": "CHAMFER", "CHANFREIN": "CHAMFER", "CHANFREINARETE": "CHAMFER", "CHAMFER": "CHAMFER",
     "IMPORT": "IMPORT", "IMPORTER": "IMPORT", "DXFIN": "IMPORT",
@@ -110,7 +112,8 @@ NAMES = {"LINE": "LIGNE", "PLINE": "POLYLIGNE", "RECT": "RECTANGLE", "CIRCLE": "
          "ERASE": "EFFACER", "BOX": "BOÎTE", "CYL": "CYLINDRE", "CONE": "CÔNE",
          "SPHERE": "SPHÈRE", "EXT": "EXTRUSION", "UNION": "UNION", "SUB": "SOUSTRACTION",
          "INTER": "INTERSECTION", "ELEV": "ÉLÉVATION", "PRESSPULL": "PRESSER/TIRER",
-         "FILLET": "RACCORD", "CHAMFER": "CHANFREIN", "REVOLVE": "RÉVOLUTION"}
+         "FILLET": "RACCORD", "CHAMFER": "CHANFREIN", "REVOLVE": "RÉVOLUTION",
+         "ARRAYRECT": "RÉSEAU RECTANGULAIRE", "ARRAYPOLAR": "RÉSEAU POLAIRE"}
 
 HEIGHT_PROMPT = "Hauteur (bougez la souris ou tapez une valeur) :"
 PROMPTS = {
@@ -134,7 +137,9 @@ PROMPTS = {
                   "Distance (souris ou valeur ; négatif = enfoncer) :"],
     "ELEV": ["Nouvelle élévation Z du plan de travail (valeur ou clic sur un point) :"],
 }
-NEEDS_SEL = {"MOVE", "COPY", "ROTATE", "ERASE", "EXT", "UNION", "INTER", "SUB", "REVOLVE"}
+NEEDS_SEL = {"MOVE", "COPY", "ROTATE", "ERASE", "EXT", "UNION", "INTER", "SUB", "REVOLVE",
+             "ARRAYRECT", "ARRAYPOLAR"}
+ARRAY_TOOLS = ("ARRAYRECT", "ARRAYPOLAR")
 
 VIEWS = {"V_TOP": (-90.0, 90.0, "Dessus"), "V_FRONT": (-90.0, 0.0, "Face"),
          "V_RIGHT": (0.0, 0.0, "Droite"), "V_ISOSE": (-45.0, 35.264, "Iso SE"),
@@ -142,6 +147,8 @@ VIEWS = {"V_TOP": (-90.0, 90.0, "Dessus"), "V_FRONT": (-90.0, 0.0, "Face"),
 
 HELP_TEXT = """DESSIN 2D : L ligne · PL polyligne · REC rectangle · C cercle · COT cote
 SOLIDES 3D : BO boîte · CY cylindre · CONE · SP sphère · EXT extrusion (d'un rectangle, polyligne fermée ou cercle)
+RR RÉSEAU RECTANGULAIRE : objets, Entrée, puis colonnes, rangées, espacements X et Y (Entrée = valeur proposée).
+RP RÉSEAU POLAIRE : objets, Entrée, puis centre, nombre d'éléments et angle à remplir (Entrée = 360°).
 REV RÉVOLUTION : choisissez des profils fermés, Entrée, puis l'axe (2 points, ou X / Y / Z) et l'angle (Entrée = 360°).
 RA RACCORD (congé) · CH CHANFREIN : cliquez les arêtes d'un solide, droites ou circulaires (elles s'éclairent),
   tapez le rayon / la distance si besoin, puis Entrée. Arête saillante = matière retirée, rentrante = ajoutée.
@@ -1150,6 +1157,7 @@ class CanvasLogic:
         self.pp = None
         self.edge_sel, self.edge_hover = [], None
         self.fillet_r, self.chamfer_d = 5.0, 5.0
+        self.arr = {"cols": 3, "rows": 2, "dx": None, "dy": None, "n": 6, "ang": 360.0, "center": None}
         self.last_point = None
         self.last_cmd = None
         self.selection = set()
@@ -1589,8 +1597,22 @@ class CanvasLogic:
         self.prompt()
         self.update()
 
+    def array_prompt(self):
+        a = self.arr
+        if self.tool == "ARRAYRECT":
+            txt = [f"Nombre de colonnes <{a['cols']}> :", f"Nombre de rangées <{a['rows']}> :",
+                   f"Espacement entre colonnes (X) <{fmt_len(a['dx'])}> :",
+                   f"Espacement entre rangées (Y) <{fmt_len(a['dy'])}> :"][self.step]
+        else:
+            txt = ["Centre du réseau (cliquez ou tapez x,y) :", f"Nombre d'éléments <{a['n']}> :",
+                   f"Angle à remplir en degrés <{fmt_len(a['ang'])}> :"][self.step]
+        self.win.set_prompt(f"{NAMES[self.tool]} — {txt}")
+
     def prompt(self):
         if not self.tool:
+            return
+        if self.tool in ARRAY_TOOLS and not self.selecting:
+            self.array_prompt()
             return
         if self.tool in ("FILLET", "CHAMFER"):
             val = self.fillet_r if self.tool == "FILLET" else self.chamfer_d
@@ -1628,6 +1650,17 @@ class CanvasLogic:
                 self.prompt()
             else:
                 self.do_sub()
+        elif t in ARRAY_TOOLS:
+            pts = [P for i in self.selection for pl in entity_wire(self.doc.entities[i]) for P in pl]
+            if not pts:
+                pts = [P for i in self.selection if self.doc.entities[i]["type"] == "solid"
+                       for f, _ in solid_data(self.doc.entities[i])["faces"] for P in f]
+            w = max(P[0] for P in pts) - min(P[0] for P in pts) if pts else 10.0
+            h = max(P[1] for P in pts) - min(P[1] for P in pts) if pts else 10.0
+            self.arr["dx"] = round(max(w * 1.5, 10.0), 3)
+            self.arr["dy"] = round(max(h * 1.5, 10.0), 3)
+            self.step = 0
+            self.prompt()
         elif t in ("EXT", "REVOLVE"):
             self.profiles = [i for i in sorted(self.selection) if is_profile(self.doc.entities[i])]
             if not self.profiles:
@@ -1722,6 +1755,15 @@ class CanvasLogic:
         if t == "PRESSPULL":
             if self.step == 0:
                 self.presspull_pick()
+            return
+        if t == "ARRAYPOLAR" and self.step == 0:
+            self.arr["center"] = p
+            self.last_point = p
+            self.step = 1
+            self.prompt()
+            self.update()
+            return
+        if t in ARRAY_TOOLS:
             return
         if t == "REVOLVE":
             if self.step == 0:
@@ -2034,6 +2076,78 @@ class CanvasLogic:
         self.win.changed()
         self.end_tool()
 
+    def array_transforms(self, center=None):
+        """Déplacements (fp, fv) des copies du réseau, l'original exclu."""
+        a, out = self.arr, []
+        if self.tool == "ARRAYRECT":
+            for i in range(max(1, a["cols"])):
+                for j in range(max(1, a["rows"])):
+                    if i or j:
+                        d = (i * a["dx"], j * a["dy"], 0.0)
+                        out.append(((lambda P, d=d: add(P, d)), (lambda v: v)))
+        else:
+            c = center if center is not None else a["center"]
+            n = max(2, a["n"])
+            full = abs(abs(a["ang"]) - 360.0) < 1e-9
+            step = a["ang"] / n if full else a["ang"] / (n - 1)
+            for k in range(1, n):
+                ang = math.radians(step * k)
+                out.append(((lambda P, ang=ang: rot_z(P, c, ang)), (lambda v, ang=ang: rotv_z(v, ang))))
+        return out
+
+    def array_value(self, v):
+        """Valeur tapée (ou None = valeur proposée) pour l'étape courante du réseau."""
+        a, t, st = self.arr, self.tool, self.step
+        if t == "ARRAYRECT":
+            key = ("cols", "rows", "dx", "dy")[st]
+            if v is not None:
+                if key in ("cols", "rows"):
+                    if v < 1 or v != int(v) or v > 500:
+                        self.win.log("Tapez un nombre entier entre 1 et 500.")
+                        return
+                    v = int(v)
+                a[key] = v
+            last = 3
+        else:
+            if st == 0:
+                self.win.log("Cliquez ou tapez le centre du réseau (x,y).")
+                return
+            key = ("center", "n", "ang")[st]
+            if v is not None:
+                if key == "n":
+                    if v < 2 or v != int(v) or v > 1000:
+                        self.win.log("Tapez un nombre entier d'éléments entre 2 et 1000.")
+                        return
+                    v = int(v)
+                elif abs(v) < 1e-9 or abs(v) > 360:
+                    self.win.log("L'angle doit être compris entre -360 et 360 (non nul).")
+                    return
+                a[key] = v
+            last = 2
+        if st >= last:
+            self.do_array()
+        else:
+            self.step += 1
+            self.prompt()
+            self.update()
+
+    def do_array(self):
+        tfs = self.array_transforms()
+        if not tfs:
+            self.win.log("Le réseau ne contient qu'un seul élément : rien à copier.")
+            self.end_tool()
+            return
+        self.doc.snapshot()
+        ents = self.doc.entities
+        sel = sorted(self.selection)
+        for fp, fv in tfs:
+            for i in sel:
+                ents.append(transformed(ents[i], fp, fv))
+        self.win.log(f"{NAMES[self.tool]} : {len(tfs) * len(sel)} copie(s) créée(s) "
+                     f"({len(tfs) + 1} éléments).")
+        self.win.changed()
+        self.end_tool()
+
     def do_revolve(self, deg):
         if abs(deg) < 1e-9:
             self.win.log("L'angle ne peut pas être nul.")
@@ -2061,6 +2175,9 @@ class CanvasLogic:
         self.end_tool()
 
     def finish(self):
+        if self.tool in ARRAY_TOOLS and not self.selecting:
+            self.array_value(None)
+            return
         if self.tool == "REVOLVE" and self.step == 2 and not self.selecting:
             self.do_revolve(360.0)
             return
@@ -2075,7 +2192,7 @@ class CanvasLogic:
         self.end_tool()
 
     def end_tool(self, silent=False):
-        if self.tool in ("MOVE", "COPY", "ROTATE", "EXT", "UNION", "INTER", "SUB", "REVOLVE"):
+        if self.tool in ("MOVE", "COPY", "ROTATE", "EXT", "UNION", "INTER", "SUB", "REVOLVE") + ARRAY_TOOLS:
             self.selection.clear()
             self.win.update_status()
         self.tool, self.step, self.pts, self.vals = None, 0, [], []
@@ -2152,6 +2269,20 @@ class CanvasLogic:
                 return
             if v is not None:
                 self.win.log("La valeur doit être positive.")
+                return
+        if self.tool in ARRAY_TOOLS and not self.selecting:
+            try:
+                self.array_value(float(t))
+                return
+            except ValueError:
+                pass
+            if self.tool == "ARRAYPOLAR" and self.step == 0:
+                p = self.parse_point(t)
+                if p is not None:
+                    self.add_point(p)
+                    return
+            if up not in COMMANDS:
+                self.win.log("Tapez une valeur (ou Entrée pour la valeur proposée).")
                 return
         if self.tool == "REVOLVE" and not self.selecting:
             if self.step == 0 and up in ("X", "Y", "Z"):
@@ -2375,6 +2506,23 @@ class CanvasLogic:
         c, t = self.cursor_w, self.tool
         pen = QPen(PREVIEW_COLOR, 1, Qt.DashLine)
         wires = []
+        if self.tool in ARRAY_TOOLS and not self.selecting:
+            center = c if (self.tool == "ARRAYPOLAR" and self.step == 0) else None
+            tfs = self.array_transforms(center)[:400]
+            base = [pl for i in self.selection for pl in entity_wire(self.doc.entities[i])]
+            if len(base) * len(tfs) > 6000:
+                base = base[:max(1, 6000 // max(1, len(tfs)))]
+            for fp, _ in tfs:
+                wires += [[fp(P) for P in pl] for pl in base]
+            self.draw_wire(p, wires, pen)
+            if self.tool == "ARRAYPOLAR":
+                ctr = center if center is not None else self.arr["center"]
+                if ctr is not None:
+                    q = self.proj(ctr)
+                    p.setPen(QPen(QColor(255, 120, 120), 1.5))
+                    p.drawLine(q + QPointF(-6, 0), q + QPointF(6, 0))
+                    p.drawLine(q + QPointF(0, -6), q + QPointF(0, 6))
+            return
         if self.tool == "REVOLVE" and not self.selecting and self.pts:
             a = self.pts[0]
             b = self.pts[1] if len(self.pts) > 1 else c
@@ -3799,7 +3947,7 @@ class MainWindow(QMainWindow):
         tb1.addSeparator()
         m = mb.addMenu("&Modification")
         for label, cmd in (("Déplacer", "MOVE"), ("Copier", "COPY"), ("Rotation", "ROTATE"),
-                           ("Effacer", "ERASE")):
+                           ("Réseau rect.", "ARRAYRECT"), ("Réseau polaire", "ARRAYPOLAR"), ("Effacer", "ERASE")):
             a = self.cmd_act(label, cmd)
             m.addAction(a)
             tb1.addAction(a)
