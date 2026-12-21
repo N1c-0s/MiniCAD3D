@@ -19,6 +19,7 @@ Créer un .exe à double-cliquer :
 import sys
 import json
 import math
+import functools
 
 from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, QDate
 from PySide6.QtGui import (QPainter, QPen, QColor, QFont, QFontMetricsF, QPolygonF, QAction,
@@ -154,6 +155,7 @@ RA RACCORD (congé) · CH CHANFREIN : cliquez les arêtes d'un solide, droites o
   tapez le rayon / la distance si besoin, puis Entrée. Arête saillante = matière retirée, rentrante = ajoutée.
 MEP MISE EN PLAN (Ctrl+P) : vues de face, dessus, gauche (projection européenne) + perspective, arêtes cachées,
   cotes d'encombrement, cartouche, A4/A3 ; export PDF et impression.
+Fichier > Ouvrir lit aussi les DXF et les DWG, avec leurs cotes et leurs textes.
 IMPORT : importe un fichier DXF (lignes, polylignes, cercles, arcs, splines, blocs) ; PT extrude ensuite les contours fermés.
 PT PRESSER/TIRER : cliquez une face d'un solide puis tirez (ajoute de la matière) ou enfoncez (en retire) ;
   sur un rectangle, cercle ou polyligne fermée, PT l'extrude directement.
@@ -292,6 +294,14 @@ def triangulate(poly, n):
 
 def dim_points(e):
     p1, p2, o = tuple(e["p1"]), tuple(e["p2"]), tuple(e["o"])
+    if e.get("dir"):
+        # cote linéaire (horizontale, verticale ou tournée) : mesure le long de la direction donnée
+        eu = norm(tuple(e["dir"]))
+        a = add(o, mul(eu, dot(sub(p1, o), eu)))
+        b = add(o, mul(eu, dot(sub(p2, o), eu)))
+        w = sub(a, p1)
+        wl = length(w)
+        return a, b, (mul(w, 1 / wl) if wl > 1e-9 else (0.0, 0.0, 0.0)), wl, dist(a, b)
     ev = sub(p2, p1)
     L = length(ev)
     if L < 1e-12:
@@ -301,6 +311,51 @@ def dim_points(e):
     w = sub(w, mul(eu, dot(w, eu)))
     wl = length(w)
     return add(p1, w), add(p2, w), (mul(w, 1 / wl) if wl > 1e-9 else (0.0, 0.0, 0.0)), wl, L
+
+
+def dim_label(e, L):
+    return e["txt"] if e.get("txt") else fmt_len(L)
+
+
+@functools.lru_cache(maxsize=20000)
+def rel_text_width(line):
+    """Largeur d'une ligne de texte, pour une hauteur de capitale de 1."""
+    try:
+        f = QFont("Arial")
+        f.setPixelSize(100)
+        return QFontMetricsF(f).horizontalAdvance(line) / 72.0
+    except Exception:
+        return 0.6 * len(line)
+
+
+def text_layout(e):
+    """Lignes d'un texte en coordonnées locales : [(ligne, x, y de la ligne de base)], et boîte (x0, y0, W, H)."""
+    h = e["h"]
+    lines = e["s"].split("\n")
+    n = len(lines)
+    ws = [rel_text_width(ln) * h for ln in lines]
+    W, H = max(ws + [h * 0.5]), h + (n - 1) * 1.6 * h
+    y0 = {"b": 0.0, "m": -H / 2, "t": -H}[e.get("va", "b")]
+    al = e.get("al", "l")
+    x0 = {"l": 0.0, "c": -W / 2, "r": -W}[al]
+    out = []
+    for i, ln in enumerate(lines):
+        x = {"l": 0.0, "c": -ws[i] / 2, "r": -ws[i]}[al]
+        out.append((ln, x, y0 + (n - 1 - i) * 1.6 * h))
+    return out, (x0, y0, W, H)
+
+
+def text_axes(e):
+    a = math.radians(e.get("rot", 0.0))
+    return (math.cos(a), math.sin(a), 0.0), (-math.sin(a), math.cos(a), 0.0)
+
+
+def text_box(e):
+    """Les 4 coins (3D) de la boîte d'un texte."""
+    _, (x0, y0, W, H) = text_layout(e)
+    u, v = text_axes(e)
+    p = tuple(e["p"])
+    return [add(p, add(mul(u, x), mul(v, y))) for x, y in ((x0, y0), (x0 + W, y0), (x0 + W, y0 + H), (x0, y0 + H))]
 
 
 def mesh_features(V, T):
@@ -516,6 +571,9 @@ def entity_wire(e):
     if t == "dim":
         a, b, *_ = dim_points(e)
         return [[a, b], [tuple(e["p1"]), a], [tuple(e["p2"]), b]]
+    if t == "text":
+        box = text_box(e)
+        return [box + [box[0]]]
     if t == "solid":
         return solid_data(e)["wire"]
     return []
@@ -537,6 +595,8 @@ def entity_snap_points(e):
         return [("cen", c)] + [("quad", add(c, mul(a, s * r))) for a in (u, v) for s in (1, -1)]
     if t == "dim":
         return [("end", tuple(e["p1"])), ("end", tuple(e["p2"]))]
+    if t == "text":
+        return [("end", tuple(e["p"]))]
     if t == "solid":
         return solid_data(e)["snaps"]
     return []
@@ -544,14 +604,18 @@ def entity_snap_points(e):
 
 def transformed(e, fp, fv):
     n = json.loads(json.dumps(e))
-    for k in ("p1", "p2", "o", "c"):
+    for k in ("p1", "p2", "o", "c", "p"):
         if k in n:
             n[k] = list(fp(tuple(n[k])))
     for k in ("pts", "v"):
         if k in n:
             n[k] = [list(fp(tuple(p))) for p in n[k]]
-    if "n" in n:
-        n["n"] = list(fv(tuple(n["n"])))
+    for k in ("n", "dir"):
+        if n.get(k):
+            n[k] = list(fv(tuple(n[k])))
+    if n.get("type") == "text":
+        d = fv(text_axes(n)[0])
+        n["rot"] = math.degrees(math.atan2(d[1], d[0]))
     return n
 
 
@@ -978,8 +1042,16 @@ def export_dxf(doc, path):
             if ang > 90 or ang <= -90:
                 ang += 180
             mid = mul(add(a, b), 0.5)
-            w(0, "TEXT"); common(layer); xyz(0, mid); w(40, DIM_TEXT_H)
-            w(1, fmt_len(L)); w(50, float(ang)); w(72, 1); xyz(1, mid)
+            w(0, "TEXT"); common(layer); xyz(0, mid); w(40, float(e.get("h", DIM_TEXT_H)))
+            w(1, dim_label(e, L)); w(50, float(ang)); w(72, 1); xyz(1, mid)
+        elif t == "text":
+            lines, _ = text_layout(e)
+            u, v = text_axes(e)
+            for ln, x, y in lines:
+                if ln.strip():
+                    P = add(tuple(e["p"]), add(mul(u, x), mul(v, y)))
+                    w(0, "TEXT"); common(layer); xyz(0, P); w(40, float(e["h"]))
+                    w(1, ln); w(50, float(e.get("rot", 0.0)))
         elif t == "solid":
             for A, B, C in solid_triangles(e):
                 w(0, "3DFACE"); common(layer)
@@ -1072,28 +1144,134 @@ def import_dxf_file(doc, path):
     def v3(v):
         return [float(v[0]), float(v[1]), float(v[2])]
 
-    def handle(ent, depth=0):
+    def clean_text(txt):
+        return txt.replace("%%c", "Ø").replace("%%C", "Ø").replace("%%d", "°").replace("%%D", "°") \
+                  .replace("%%p", "±").replace("%%P", "±")
+
+    def add_text(layer, p, h, txt, rot, al, va):
+        txt = clean_text(txt).strip("\n")
+        if txt.strip() and h > 0:
+            new.append({"type": "text", "p": v3(p), "h": float(h), "s": txt, "rot": float(rot),
+                        "al": al, "va": va, "layer": layer})
+
+    def import_dimension(ent, layer, depth):
+        subs = []
+        try:
+            subs = list(ent.virtual_entities())
+        except Exception:
+            pass
+        txt, th = None, None
+        for ve in subs:
+            vt = ve.dxftype()
+            if vt == "MTEXT":
+                txt, th = " ".join(clean_text(ve.plain_text()).split()), float(ve.dxf.char_height)
+            elif vt == "TEXT":
+                txt, th = clean_text(ve.plain_text()).strip(), float(ve.dxf.height)
+        dt = ent.dimtype
+        d, prefix = None, ""
+        dp = ent.dxf.get("defpoint")
+        if dt in (0, 1):
+            d = {"type": "dim", "p1": v3(ent.dxf.defpoint2), "p2": v3(ent.dxf.defpoint3), "o": v3(dp)}
+            if dt == 0:
+                ang = math.radians(ent.dxf.get("angle", 0.0))
+                d["dir"] = [math.cos(ang), math.sin(ang), 0.0]
+        elif dt in (3, 4):
+            p2 = v3(ent.dxf.defpoint4)
+            d = {"type": "dim", "p1": v3(dp), "p2": p2, "o": list(mul(add(tuple(v3(dp)), tuple(p2)), 0.5))}
+            prefix = "Ø" if dt == 3 else "R"
+            if dt == 4:
+                d["one"] = True
+        L = dim_points(d)[4] if d else 0.0
+        if d is None or L < 1e-9:
+            # cotes d'angle, ordonnées… : reprises telles qu'elles sont dessinées dans le fichier
+            if not subs:
+                return False
+            for ve in subs:
+                handle(ve, depth + 1, layer)
+            return True
+        if txt is None:
+            raw = ent.dxf.get("text", "")
+            if raw not in ("", "<>"):
+                try:
+                    from ezdxf.tools.text import plain_mtext
+                    raw = plain_mtext(raw)
+                except Exception:
+                    pass
+                txt = clean_text(raw.replace("<>", prefix + fmt_len(L)))
+            elif prefix:
+                txt = prefix + fmt_len(L)
+        if txt and txt.replace(",", ".") != fmt_len(L):
+            d["txt"] = txt
+        if th is None:
+            try:
+                st = ent.get_dim_style()
+                th = float(st.dxf.get("dimtxt", 2.5)) * (float(st.dxf.get("dimscale", 1.0)) or 1.0)
+            except Exception:
+                th = DIM_TEXT_H
+        d["h"] = th
+        d["layer"] = layer
+        new.append(d)
+        return True
+
+    def handle(ent, depth=0, inherit=None):
         t = ent.dxftype()
         try:
+            if t == "POINT":
+                return
+            own = ent.dxf.get("layer", "0") or "0"
+            layer = inherit if (inherit and own == "0") else layer_of(ent)
+            if t in ("DIMENSION", "ARC_DIMENSION", "LARGE_RADIAL_DIMENSION"):
+                if import_dimension(ent, layer, depth):
+                    return
+            if t in ("TEXT", "ATTRIB", "ATTDEF"):
+                if t != "TEXT" and getattr(ent, "is_invisible", False):
+                    return
+                al, p1, _p2 = ent.get_placement()
+                name = al.name
+                hal = "r" if "RIGHT" in name else ("c" if ("CENTER" in name or name == "MIDDLE") else "l")
+                va = "t" if name.startswith("TOP") else ("m" if "MIDDLE" in name else "b")
+                add_text(layer, p1, ent.dxf.height, ent.plain_text(), ent.dxf.get("rotation", 0.0), hal, va)
+                return
+            if t == "MTEXT":
+                ap = int(ent.dxf.get("attachment_point", 1))
+                add_text(layer, ent.dxf.insert, ent.dxf.char_height, ent.plain_text(), ent.get_rotation(),
+                         "lcr"[(ap - 1) % 3], "tmb"[min(2, (ap - 1) // 3)])
+                return
+            if t == "LEADER":
+                pts = [v3(v) for v in ent.vertices]
+                if len(pts) >= 2:
+                    new.append({"type": "pline", "pts": pts, "closed": False, "layer": layer})
+                return
+            if t in ("SOLID", "TRACE"):
+                raw = [v3(ent.dxf.get(k)) for k in ("vtx0", "vtx1", "vtx3", "vtx2")]
+                pts = []
+                for P in raw:
+                    if all(dist(tuple(P), tuple(Q)) > 1e-9 for Q in pts):
+                        pts.append(P)
+                if len(pts) >= 3:
+                    new.append({"type": "pline", "pts": pts, "closed": True, "layer": layer})
+                return
             if t == "3DFACE":
                 vs = [v3(ent.dxf.get(k)) for k in ("vtx0", "vtx1", "vtx2", "vtx3")]
-                tris = faces3d.setdefault(layer_of(ent), [])
+                tris = faces3d.setdefault(layer, [])
                 tris.append(vs[:3])
                 if dist(tuple(vs[3]), tuple(vs[2])) > 1e-9:
                     tris.append([vs[0], vs[2], vs[3]])
                 return
             if t == "INSERT" and depth < 8:
                 for sub_ent in ent.virtual_entities():
-                    handle(sub_ent, depth + 1)
+                    handle(sub_ent, depth + 1, layer)
+                for att in ent.attribs:
+                    handle(att, depth + 1, layer)
                 return
             if t == "LINE":
-                new.append({"type": "line", "p1": v3(ent.dxf.start), "p2": v3(ent.dxf.end), "layer": layer_of(ent)})
+                new.append({"type": "line", "p1": v3(ent.dxf.start), "p2": v3(ent.dxf.end), "layer": layer})
                 return
             if t == "CIRCLE":
                 c = ent.ocs().to_wcs(ent.dxf.center)
                 n = v3(ent.dxf.get("extrusion", (0, 0, 1)))
                 new.append({"type": "circle", "c": v3(c), "r": float(ent.dxf.radius), "n": list(norm(tuple(n))),
-                            "layer": layer_of(ent)})
+                            "layer": layer})
                 return
             if t in ("LWPOLYLINE", "POLYLINE", "ARC", "ELLIPSE", "SPLINE"):
                 if t == "POLYLINE" and (ent.is_poly_face_mesh or ent.is_polygon_mesh):
@@ -1108,8 +1286,15 @@ def import_dxf_file(doc, path):
                 if closed:
                     clean.pop()
                 if len(clean) >= 2:
-                    new.append({"type": "pline", "pts": clean, "closed": closed, "layer": layer_of(ent)})
+                    new.append({"type": "pline", "pts": clean, "closed": closed, "layer": layer})
                 return
+            if depth < 8 and t in ("MULTILEADER", "MLEADER", "ACAD_TABLE", "MLINE") \
+                    and hasattr(ent, "virtual_entities"):
+                subs = list(ent.virtual_entities())
+                if subs:
+                    for ve in subs:
+                        handle(ve, depth + 1, layer)
+                    return
         except Exception:
             pass
         skipped[t] = skipped.get(t, 0) + 1
@@ -1629,6 +1814,8 @@ class CanvasLogic:
     # ---------------------------------------------------- sélection
     def edge_dist(self, e, q):
         best = 1e18
+        if e["type"] == "text" and QPolygonF([self.proj(P) for P in text_box(e)]).containsPoint(q, Qt.OddEvenFill):
+            return 0.0
         for pl in entity_wire(e):
             sp = [self.proj(P) for P in pl]
             for a, b in zip(sp, sp[1:]):
@@ -2553,16 +2740,51 @@ class CanvasLogic:
         else:
             self.draw_wire(p, entity_wire(e), pen)
 
+    def draw_text(self, p, e, color, selected=False):
+        P0 = self.proj(tuple(e["p"]))
+        u, v = text_axes(e)
+        U = self.proj(add(tuple(e["p"]), u)) - P0
+        V = self.proj(add(tuple(e["p"]), v)) - P0
+        sx, sy = math.hypot(U.x(), U.y()), math.hypot(V.x(), V.y())
+        lines, (x0, y0, W, H) = text_layout(e)
+        reach = (abs(x0) + W + abs(y0) + H) * max(sx, sy)
+        if P0.x() < -reach or P0.y() < -reach or P0.x() > self.width() + reach or P0.y() > self.height() + reach:
+            return
+        px = e["h"] / 0.72 * sy
+        p.setPen(QPen(color, 1.0))
+        if px < 4 or sx < 1e-6:
+            box = text_box(e)
+            p.drawLine(self.proj(box[0]), self.proj(box[1]))
+            return
+        font = QFont("Arial")
+        font.setPixelSize(max(1, int(round(px))))
+        p.save()
+        p.translate(P0)
+        p.rotate(math.degrees(math.atan2(U.y(), U.x())))
+        p.setFont(font)
+        for ln, x, y in lines:
+            p.drawText(QPointF(x * sx, -y * sy), ln)
+        p.restore()
+        if selected:
+            box = text_box(e)
+            p.setPen(QPen(color, 1.0, Qt.DashLine))
+            p.setBrush(Qt.NoBrush)
+            p.drawPolygon(QPolygonF([self.proj(P) for P in box]))
+
     def draw_dim(self, p, e, pen, lines=True):
         a, b, wn, wl, L = dim_points(e)
         if L == 0:
             return
+        th = e.get("h", DIM_TEXT_H)
         p.setPen(pen)
         p.setBrush(Qt.NoBrush)
         if lines:
-            gap, ext = min(1.0, wl), 1.5
             for q, r in ((tuple(e["p1"]), a), (tuple(e["p2"]), b)):
-                p.drawLine(self.proj(add(q, mul(wn, gap))), self.proj(add(r, mul(wn, ext))))
+                dq = sub(r, q)
+                lq = length(dq)
+                if lq > 1e-9:
+                    nq = mul(dq, 1 / lq)
+                    p.drawLine(self.proj(add(q, mul(nq, min(0.4 * th, lq)))), self.proj(add(r, mul(nq, 0.6 * th))))
         A, B = self.proj(a), self.proj(b)
         if lines:
             p.drawLine(A, B)
@@ -2570,23 +2792,23 @@ class CanvasLogic:
         if Ls < 1:
             return
         ux, uy = (B.x() - A.x()) / Ls, (B.y() - A.y()) / Ls
-        size = min(DIM_ARROW * self.s, Ls / 3)
+        size = min(th * self.s, Ls / 3)
         p.setBrush(pen.color())
-        for tip, sx in ((A, 1), (B, -1)):
+        for tip, sx in (((B, -1),) if e.get("one") else ((A, 1), (B, -1))):
             vx, vy, w = ux * sx, uy * sx, size * 0.3
             p.drawPolygon(QPolygonF([tip,
                                      QPointF(tip.x() + vx * size - vy * w, tip.y() + vy * size + vx * w),
                                      QPointF(tip.x() + vx * size + vy * w, tip.y() + vy * size - vx * w)]))
         p.setBrush(Qt.NoBrush)
-        px = max(9, int(DIM_TEXT_H * self.s))
+        px = max(9, int(th / 0.72 * self.s))
         font = QFont("Arial")
         font.setPixelSize(px)
         ang = math.degrees(math.atan2(B.y() - A.y(), B.x() - A.x()))
-        if ang > 90:
+        if ang > 89.999:            # texte vertical lisible depuis la droite
             ang -= 180
-        elif ang <= -90:
+        elif ang < -90.001:
             ang += 180
-        txt = fmt_len(L)
+        txt = dim_label(e, L)
         p.save()
         p.translate((A + B) / 2)
         p.rotate(ang)
@@ -2783,6 +3005,8 @@ class CanvasLogic:
             if e["type"] == "dim":
                 col = SEL_COLOR if i in sel else self.layer_color(e)
                 self.draw_dim(p, e, QPen(col, 1.0), lines=dims_lines)
+            elif e["type"] == "text":
+                self.draw_text(p, e, SEL_COLOR if i in sel else self.layer_color(e), i in sel)
         self.draw_hover(p)
         self.draw_preview(p)
         self.draw_box(p)
@@ -2803,7 +3027,7 @@ class CanvasLogic:
         if self.shaded:
             self.draw_shaded_soft(p, sel)
         for i, e in enumerate(ents):
-            if (e["type"] == "solid" and self.shaded) or e["type"] == "dim":
+            if (e["type"] == "solid" and self.shaded) or e["type"] in ("dim", "text"):
                 continue
             if i in sel:
                 self.draw_wire(p, entity_wire(e), QPen(SEL_COLOR, 1.6, Qt.DashLine))
@@ -2955,6 +3179,10 @@ if HAS_GL:
                                     seg(pts[j], pts[(j + 1) % m], ec)
                         continue
                     wires = sd["wire"]
+                elif e["type"] == "text":
+                    for P in text_box(e):
+                        grow(P)
+                    continue
                 else:
                     wires = entity_wire(e)
                 c = selc if hl else col
@@ -4945,8 +5173,28 @@ class MainWindow(QMainWindow):
     def open_file(self):
         if not self.maybe_save():
             return
-        path, _ = QFileDialog.getOpenFileName(self, "Ouvrir", "", FILE_FILTER)
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Ouvrir", "", "Tous les dessins (*.mcad *.dxf *.dwg);;" + FILE_FILTER + ";;DXF (*.dxf);;DWG (*.dwg)")
         if not path:
+            return
+        self.open_path(path)
+
+    def open_path(self, path):
+        if path.lower().endswith((".dxf", ".dwg")):
+            if path.lower().endswith(".dwg"):
+                odafc, err = odafc_ready()
+                if odafc is None:
+                    QMessageBox.information(self, APP_NAME, err)
+                    return
+            self.doc.reset()
+            self.canvas.selection.clear()
+            self.canvas.end_tool()
+            self.canvas.scene_changed()
+            self.import_dxf(path=path)
+            self.doc.undo_stack.clear()
+            self.doc.dirty = False
+            self.refresh_layers()
+            self.update_title()
             return
         try:
             self.doc.load(path)
@@ -4991,17 +5239,19 @@ class MainWindow(QMainWindow):
         PlanDialog(self).exec()
         self.canvas.setFocus()
 
-    def import_dxf(self, dwg=False):
-        if dwg:
-            odafc, err = odafc_ready()
-            if odafc is None:
-                QMessageBox.information(self, APP_NAME, err)
-                return
-            path, _ = QFileDialog.getOpenFileName(self, "Importer un DWG", "", "DWG (*.dwg)")
-        else:
-            path, _ = QFileDialog.getOpenFileName(self, "Importer un DXF", "", "DXF (*.dxf)")
+    def import_dxf(self, dwg=False, path=None):
+        if path is None:
+            if dwg:
+                odafc, err = odafc_ready()
+                if odafc is None:
+                    QMessageBox.information(self, APP_NAME, err)
+                    return
+                path, _ = QFileDialog.getOpenFileName(self, "Importer un DWG", "", "DWG (*.dwg)")
+            else:
+                path, _ = QFileDialog.getOpenFileName(self, "Importer un DXF", "", "DXF (*.dxf)")
         if not path:
             return
+        count0 = len(self.doc.entities)
         kind = "DWG" if path.lower().endswith(".dwg") else "DXF"
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
@@ -5018,6 +5268,10 @@ class MainWindow(QMainWindow):
         self.changed()
         self.canvas.zoom_extents()
         msg = f"{kind} importé : {n} objet(s)"
+        added = self.doc.entities[count0:]
+        nd, nt = sum(e["type"] == "dim" for e in added), sum(e["type"] == "text" for e in added)
+        if nd or nt:
+            msg += f", dont {nd} cote(s) et {nt} texte(s)"
         if layers:
             msg += f", {layers} calque(s) ajouté(s)"
         if skipped:
@@ -5105,6 +5359,10 @@ def main():
     app.setPalette(pal)
     win = MainWindow()
     win.show()
+    import os
+    files = [a for a in sys.argv[1:] if not a.startswith("--") and os.path.isfile(a)]
+    if files:
+        QTimer.singleShot(300, lambda: win.open_path(files[0]))
     sys.exit(app.exec())
 
 

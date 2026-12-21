@@ -35,6 +35,8 @@ cliquez sur « Informations complémentaires » puis « Exécuter quand même »
 - Ligne de commande façon AutoCAD, accrochages aux objets, ortho, grille, calques
 - **DWG** (optionnel) : import et export via l'ODA File Converter, à activer dans *Fichier > Options DWG*
   uniquement si votre entreprise a le droit de l'utiliser (licence ODA : usage non commercial pour les non-membres)
+- **Ouvrir un DXF ou un DWG avec ses cotes et ses textes** : cotes linéaires, alignées, de diamètre et de rayon
+  reprises en vraies cotes avec leur texte d'origine, autres annotations (angles, repères) reprises à l'identique
 - Fichiers `.mcad`, **import DXF** (lignes, polylignes, cercles, arcs, splines, blocs, calques),
   export **DXF** (3D) et **STL** (impression 3D)
 
