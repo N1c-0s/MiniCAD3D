@@ -1,0 +1,2005 @@
+"""
+MiniCAD 3D - modeleur 3D pour Windows, inspiré d'AutoCAD (Python + PySide6).
+
+Installation sous Windows :
+  1. Installez Python 3.10+ depuis python.org (cochez « Add python.exe to PATH »).
+  2. Dans un terminal (touche Windows, tapez « cmd ») :
+        pip install PySide6 numpy manifold3d
+     (numpy + manifold3d servent à UNION / SOUSTRACTION / INTERSECTION)
+  3. Lancez :   python minicad3d.py
+
+Créer un .exe à double-cliquer :
+  pip install pyinstaller
+  pyinstaller --onefile --windowed --collect-all manifold3d --name MiniCAD3D minicad3d.py
+  -> l'exécutable est dans le dossier « dist ».
+"""
+
+import sys
+import json
+import math
+
+from PySide6.QtCore import Qt, QPointF, QRectF
+from PySide6.QtGui import (QPainter, QPen, QColor, QFont, QPolygonF, QAction,
+                           QKeySequence, QPixmap, QIcon, QPalette)
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
+                               QHBoxLayout, QLineEdit, QPlainTextEdit, QLabel,
+                               QToolBar, QComboBox, QFileDialog, QMessageBox,
+                               QInputDialog, QColorDialog, QToolButton)
+
+try:
+    import numpy as np
+    from manifold3d import Manifold, Mesh
+    HAS_MANIFOLD = True
+except Exception:
+    HAS_MANIFOLD = False
+
+APP_NAME = "MiniCAD 3D"
+FILE_FILTER = "Dessin MiniCAD (*.mcad)"
+
+BG = QColor(33, 40, 48)
+GRID_MINOR = QColor(44, 52, 62)
+GRID_MAJOR = QColor(60, 71, 85)
+SEL_COLOR = QColor(90, 170, 255)
+PREVIEW_COLOR = QColor(255, 210, 80)
+SNAP_COLOR = QColor(80, 255, 120)
+CROSS_COLOR = QColor(220, 220, 220)
+EDGE_COLOR = QColor(12, 12, 12)
+
+DIM_TEXT_H = 2.5
+DIM_ARROW = 2.5
+
+EX, EY, EZ = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+
+COMMANDS = {
+    "L": "LINE", "LIGNE": "LINE", "LINE": "LINE",
+    "PL": "PLINE", "POLYLIGN": "PLINE", "POLYLIGNE": "PLINE", "PLINE": "PLINE",
+    "REC": "RECT", "RECTANG": "RECT", "RECTANGLE": "RECT",
+    "C": "CIRCLE", "CERCLE": "CIRCLE", "CIRCLE": "CIRCLE",
+    "COT": "DIM", "COTALI": "DIM", "DIM": "DIM",
+    "BO": "BOX", "BOITE": "BOX", "BOÎTE": "BOX", "BOX": "BOX",
+    "CY": "CYL", "CYL": "CYL", "CYLINDRE": "CYL", "CYLINDER": "CYL",
+    "CONE": "CONE", "CÔNE": "CONE",
+    "SP": "SPHERE", "SPHERE": "SPHERE", "SPHÈRE": "SPHERE",
+    "EXT": "EXT", "EXTRUSION": "EXT", "EXTRUDE": "EXT",
+    "UNI": "UNION", "UNION": "UNION",
+    "SOUS": "SUB", "SOUSTRACTION": "SUB", "SU": "SUB", "SUBTRACT": "SUB",
+    "INT": "INTER", "INTER": "INTER", "INTERSECTION": "INTER", "IN": "INTER",
+    "D": "MOVE", "DEPLACER": "MOVE", "DÉPLACER": "MOVE", "M": "MOVE", "MOVE": "MOVE",
+    "CP": "COPY", "COPIER": "COPY", "COPY": "COPY",
+    "RO": "ROTATE", "ROTATION": "ROTATE", "ROTATE": "ROTATE",
+    "EF": "ERASE", "E": "ERASE", "EFFACER": "ERASE", "ERASE": "ERASE",
+    "U": "UNDO", "ANNULER": "UNDO", "UNDO": "UNDO",
+    "ZE": "ZOOMEXT", "Z": "ZOOMEXT", "ZOOM": "ZOOMEXT",
+    "ELEV": "ELEV", "EL": "ELEV", "ÉLEV": "ELEV",
+    "DESSUS": "V_TOP", "HAUT": "V_TOP", "TOP": "V_TOP",
+    "FACE": "V_FRONT", "AVANT": "V_FRONT", "FRONT": "V_FRONT",
+    "DROITE": "V_RIGHT", "RIGHT": "V_RIGHT",
+    "ISO": "V_ISOSE", "ISOSE": "V_ISOSE", "ISOSO": "V_ISOSW",
+    "OMBRE": "SHADE", "OMBRÉ": "SHADE", "FILAIRE": "WIRE",
+    "AIDE": "HELP", "HELP": "HELP", "?": "HELP",
+}
+
+NAMES = {"LINE": "LIGNE", "PLINE": "POLYLIGNE", "RECT": "RECTANGLE", "CIRCLE": "CERCLE",
+         "DIM": "COTE", "MOVE": "DÉPLACER", "COPY": "COPIER", "ROTATE": "ROTATION",
+         "ERASE": "EFFACER", "BOX": "BOÎTE", "CYL": "CYLINDRE", "CONE": "CÔNE",
+         "SPHERE": "SPHÈRE", "EXT": "EXTRUSION", "UNION": "UNION", "SUB": "SOUSTRACTION",
+         "INTER": "INTERSECTION", "ELEV": "ÉLÉVATION"}
+
+HEIGHT_PROMPT = "Hauteur (bougez la souris ou tapez une valeur) :"
+PROMPTS = {
+    "LINE": ["Premier point :", "Point suivant (Entrée pour terminer) :"],
+    "PLINE": ["Point de départ :", "Point suivant (C = clore, Entrée = terminer) :"],
+    "RECT": ["Premier coin :", "Coin opposé (ou @largeur,hauteur) :"],
+    "CIRCLE": ["Centre :", "Rayon :"],
+    "DIM": ["Origine de la 1re ligne d'attache :", "Origine de la 2e ligne d'attache :",
+            "Position de la ligne de cote :"],
+    "MOVE": ["Point de base :", "Deuxième point :"],
+    "COPY": ["Point de base :", "Deuxième point (Entrée pour terminer) :"],
+    "ROTATE": ["Point de base (axe vertical) :", "Angle de rotation (degrés ou clic) :"],
+    "BOX": ["Premier coin de la base :", "Coin opposé (ou @longueur,largeur) :", HEIGHT_PROMPT],
+    "CYL": ["Centre de la base :", "Rayon :", HEIGHT_PROMPT],
+    "CONE": ["Centre de la base :", "Rayon :", HEIGHT_PROMPT],
+    "SPHERE": ["Centre :", "Rayon :"],
+    "EXT": ["Hauteur d'extrusion (souris ou valeur) :"],
+    "ELEV": ["Nouvelle élévation Z du plan de travail (valeur ou clic sur un point) :"],
+}
+NEEDS_SEL = {"MOVE", "COPY", "ROTATE", "ERASE", "EXT", "UNION", "INTER", "SUB"}
+
+VIEWS = {"V_TOP": (-90.0, 90.0, "Dessus"), "V_FRONT": (-90.0, 0.0, "Face"),
+         "V_RIGHT": (0.0, 0.0, "Droite"), "V_ISOSE": (-45.0, 35.264, "Iso SE"),
+         "V_ISOSW": (-135.0, 35.264, "Iso SO")}
+
+HELP_TEXT = """DESSIN 2D : L ligne · PL polyligne · REC rectangle · C cercle · COT cote
+SOLIDES 3D : BO boîte · CY cylindre · CONE · SP sphère · EXT extrusion (d'un rectangle, polyligne fermée ou cercle)
+BOOLÉENS : UNI union · SOUS soustraction (solides à garder, Entrée, solides à retirer, Entrée) · INT intersection
+MODIFIER : D déplacer · CP copier · RO rotation · EF effacer · U annuler
+VUES : DESSUS · FACE · DROITE · ISO (Iso SE) · ISOSO · ZE zoom étendu · OMBRE / FILAIRE · ELEV hauteur du plan de travail
+Points : clic, x,y  x,y,z  @dx,dy  @dx,dy,dz  @dist<angle — un nombre seul = distance vers le curseur
+Hauteur des solides : bougez la souris vers le haut/bas (en vue Iso) ou tapez la valeur.
+Souris : molette = zoom · bouton du milieu = panoramique · Maj+bouton du milieu ou Ctrl+clic gauche = ORBITE · clic droit = Entrée
+Sélection : clic, ou cadre (gauche→droite = fenêtre, droite→gauche = capture). Maj+clic retire.
+F3 accrochage objet · F6 ombré · F7 grille · F8 ortho · F9 résolution · Échap annule · Suppr efface"""
+
+
+# ================================================================ maths 3D
+
+def add(a, b): return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
+def sub(a, b): return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+def mul(a, k): return (a[0] * k, a[1] * k, a[2] * k)
+def dot(a, b): return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+def cross(a, b): return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+def length(a): return math.sqrt(dot(a, a))
+def dist(a, b): return length(sub(a, b))
+def neg(a): return (-a[0], -a[1], -a[2])
+
+
+def norm(a):
+    L = length(a)
+    return mul(a, 1.0 / L) if L > 1e-12 else (0.0, 0.0, 0.0)
+
+
+def centroid(pts):
+    n = len(pts)
+    return (sum(p[0] for p in pts) / n, sum(p[1] for p in pts) / n, sum(p[2] for p in pts) / n)
+
+
+def newell(pts):
+    nx = ny = nz = 0.0
+    m = len(pts)
+    for i in range(m):
+        a, b = pts[i], pts[(i + 1) % m]
+        nx += (a[1] - b[1]) * (a[2] + b[2])
+        ny += (a[2] - b[2]) * (a[0] + b[0])
+        nz += (a[0] - b[0]) * (a[1] + b[1])
+    return (nx, ny, nz)
+
+
+def basis(n):
+    """Deux axes (u, v) du plan de normale n, avec u x v = n."""
+    n = norm(n)
+    u = norm(cross(EY, n)) if abs(n[2]) > 0.9 else norm(cross(EZ, n))
+    return u, cross(n, u)
+
+
+def circle_pts(c, r, n, seg=48):
+    u, v = basis(n)
+    return [add(c, add(mul(u, r * math.cos(2 * math.pi * k / seg)),
+                       mul(v, r * math.sin(2 * math.pi * k / seg)))) for k in range(seg)]
+
+
+def rot_z(p, base, ang):
+    ca, sa = math.cos(ang), math.sin(ang)
+    dx, dy = p[0] - base[0], p[1] - base[1]
+    return (base[0] + dx * ca - dy * sa, base[1] + dx * sa + dy * ca, p[2])
+
+
+def rotv_z(v, ang):
+    ca, sa = math.cos(ang), math.sin(ang)
+    return (v[0] * ca - v[1] * sa, v[0] * sa + v[1] * ca, v[2])
+
+
+def seg_dist2d(q, a, b):
+    dx, dy = b.x() - a.x(), b.y() - a.y()
+    l2 = dx * dx + dy * dy
+    t = 0.0 if l2 == 0 else max(0.0, min(1.0, ((q.x() - a.x()) * dx + (q.y() - a.y()) * dy) / l2))
+    return math.hypot(q.x() - a.x() - t * dx, q.y() - a.y() - t * dy)
+
+
+def fmt_len(v):
+    s = f"{v:.2f}".rstrip("0").rstrip(".")
+    return s if s != "-0" else "0"
+
+
+def _in_tri(p, a, b, c):
+    def s(p1, p2, p3):
+        return (p1[0] - p3[0]) * (p2[1] - p3[1]) - (p2[0] - p3[0]) * (p1[1] - p3[1])
+    d1, d2, d3 = s(p, a, b), s(p, b, c), s(p, c, a)
+    neg_ = d1 < 0 or d2 < 0 or d3 < 0
+    pos_ = d1 > 0 or d2 > 0 or d3 > 0
+    return not (neg_ and pos_)
+
+
+def triangulate(poly, n):
+    """Découpe un polygone plan (même concave) en triangles orientés selon n."""
+    pts = []
+    for p in poly:
+        if not pts or dist(p, pts[-1]) > 1e-9:
+            pts.append(p)
+    if len(pts) > 1 and dist(pts[0], pts[-1]) < 1e-9:
+        pts.pop()
+    m = len(pts)
+    if m < 3:
+        return []
+    if m == 3:
+        return [tuple(pts)]
+    u, v = basis(n)
+    q = [(dot(p, u), dot(p, v)) for p in pts]
+    area = sum(q[i][0] * q[(i + 1) % m][1] - q[(i + 1) % m][0] * q[i][1] for i in range(m))
+    idx = list(range(m))
+    if area < 0:
+        idx.reverse()
+    tris = []
+    while len(idx) > 3:
+        found = False
+        for k in range(len(idx)):
+            i0, i1, i2 = idx[k - 1], idx[k], idx[(k + 1) % len(idx)]
+            a, b, c = q[i0], q[i1], q[i2]
+            if (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) <= 1e-12:
+                continue
+            if any(_in_tri(q[j], a, b, c) for j in idx if j not in (i0, i1, i2)):
+                continue
+            tris.append((pts[i0], pts[i1], pts[i2]))
+            idx.pop(k)
+            found = True
+            break
+        if not found:
+            break
+    for k in range(1, len(idx) - 1):
+        tris.append((pts[idx[0]], pts[idx[k]], pts[idx[k + 1]]))
+    return tris
+
+
+# ================================================================ entités
+
+def dim_points(e):
+    p1, p2, o = tuple(e["p1"]), tuple(e["p2"]), tuple(e["o"])
+    ev = sub(p2, p1)
+    L = length(ev)
+    if L < 1e-12:
+        return p1, p2, (0.0, 0.0, 0.0), 0.0, 0.0
+    eu = mul(ev, 1 / L)
+    w = sub(o, p1)
+    w = sub(w, mul(eu, dot(w, eu)))
+    wl = length(w)
+    return add(p1, w), add(p2, w), (mul(w, 1 / wl) if wl > 1e-9 else (0.0, 0.0, 0.0)), wl, L
+
+
+def mesh_features(V, T):
+    edges, normals = {}, []
+    for ti, (a, b, c) in enumerate(T):
+        normals.append(norm(cross(sub(V[b], V[a]), sub(V[c], V[a]))))
+        for i, j in ((a, b), (b, c), (c, a)):
+            edges.setdefault((min(i, j), max(i, j)), []).append(ti)
+    return {k for k, tl in edges.items()
+            if len(tl) != 2 or dot(normals[tl[0]], normals[tl[1]]) < 0.9}
+
+
+def build_solid(e):
+    """Renvoie (faces, filaire, points d'accrochage) d'un solide."""
+    k = e["kind"]
+    faces, wire, snaps = [], [], []
+    if k == "ext":
+        P = [tuple(p) for p in e["pts"]]
+        n, h, sm = tuple(e["n"]), e["h"], e.get("smooth", False)
+        m = len(P)
+        Tp = [add(p, mul(n, h)) for p in P]
+        faces.append((P[::-1], [True] * m))
+        faces.append((Tp, [True] * m))
+        for i in range(m):
+            j = (i + 1) % m
+            faces.append(([P[i], P[j], Tp[j], Tp[i]], [True, not sm, True, not sm]))
+        wire += [P + [P[0]], Tp + [Tp[0]]]
+        quarter = [0, m // 4, m // 2, 3 * m // 4]
+        for i in (quarter if sm else range(m)):
+            wire.append([P[i], Tp[i]])
+        if sm:
+            snaps = [("cen", centroid(P)), ("cen", centroid(Tp))]
+            snaps += [("quad", P[i]) for i in quarter] + [("quad", Tp[i]) for i in quarter]
+        else:
+            snaps = [("end", q) for q in P + Tp]
+            for i in range(m):
+                j = (i + 1) % m
+                snaps.append(("mid", mul(add(P[i], P[j]), 0.5)))
+                snaps.append(("mid", mul(add(Tp[i], Tp[j]), 0.5)))
+                snaps.append(("mid", mul(add(P[i], Tp[i]), 0.5)))
+    elif k == "cone":
+        c, n, r, h = tuple(e["c"]), tuple(e["n"]), e["r"], e["h"]
+        B = circle_pts(c, r, n)
+        apex = add(c, mul(n, h))
+        m = len(B)
+        faces.append((B[::-1], [True] * m))
+        for i in range(m):
+            faces.append(([B[i], B[(i + 1) % m], apex], [True, False, False]))
+        quarter = [0, m // 4, m // 2, 3 * m // 4]
+        wire.append(B + [B[0]])
+        wire += [[B[i], apex] for i in quarter]
+        snaps = [("cen", c), ("end", apex)] + [("quad", B[i]) for i in quarter]
+    elif k == "sphere":
+        c, r = tuple(e["c"]), e["r"]
+        nlon, nlat = 32, 16
+
+        def S(i, j):
+            lon = 2 * math.pi * i / nlon
+            lat = -math.pi / 2 + math.pi * j / nlat
+            return (c[0] + r * math.cos(lat) * math.cos(lon),
+                    c[1] + r * math.cos(lat) * math.sin(lon), c[2] + r * math.sin(lat))
+        for j in range(nlat):
+            for i in range(nlon):
+                faces.append(([S(i, j), S(i + 1, j), S(i + 1, j + 1), S(i, j + 1)], [False] * 4))
+        for ax in (EZ, EX, EY):
+            cp = circle_pts(c, r, ax)
+            wire.append(cp + [cp[0]])
+        snaps = [("cen", c)] + [("quad", add(c, mul(a, s * r))) for a in (EX, EY, EZ) for s in (1, -1)]
+    elif k == "mesh":
+        V = [tuple(p) for p in e["v"]]
+        T = [tuple(t) for t in e["t"]]
+        feat = mesh_features(V, T)
+        for a, b, c in T:
+            faces.append(([V[a], V[b], V[c]], [(min(a, b), max(a, b)) in feat,
+                                               (min(b, c), max(b, c)) in feat,
+                                               (min(c, a), max(c, a)) in feat]))
+        wire = [[V[i], V[j]] for i, j in feat]
+        used = sorted({i for ij in feat for i in ij})[:3000]
+        snaps = [("end", V[i]) for i in used]
+    return faces, wire, snaps
+
+
+_cache = {}
+
+
+def solid_data(e):
+    c = _cache.get(id(e))
+    if c is not None and c[0] is e:
+        return c[1]
+    if len(_cache) > 4000:
+        _cache.clear()
+    data = build_solid(e)
+    _cache[id(e)] = (e, data)
+    return data
+
+
+def entity_wire(e):
+    t = e["type"]
+    if t == "line":
+        return [[tuple(e["p1"]), tuple(e["p2"])]]
+    if t == "pline":
+        pts = [tuple(p) for p in e["pts"]]
+        return [pts + [pts[0]]] if e.get("closed") else [pts]
+    if t == "circle":
+        cp = circle_pts(tuple(e["c"]), e["r"], tuple(e["n"]), 64)
+        return [cp + [cp[0]]]
+    if t == "dim":
+        a, b, *_ = dim_points(e)
+        return [[a, b], [tuple(e["p1"]), a], [tuple(e["p2"]), b]]
+    if t == "solid":
+        return solid_data(e)[1]
+    return []
+
+
+def entity_snap_points(e):
+    t = e["type"]
+    if t == "line":
+        p1, p2 = tuple(e["p1"]), tuple(e["p2"])
+        return [("end", p1), ("end", p2), ("mid", mul(add(p1, p2), 0.5))]
+    if t == "pline":
+        pts = [tuple(p) for p in e["pts"]]
+        out = [("end", q) for q in pts]
+        segs = list(zip(pts, pts[1:])) + ([(pts[-1], pts[0])] if e.get("closed") else [])
+        return out + [("mid", mul(add(a, b), 0.5)) for a, b in segs]
+    if t == "circle":
+        c, r = tuple(e["c"]), e["r"]
+        u, v = basis(tuple(e["n"]))
+        return [("cen", c)] + [("quad", add(c, mul(a, s * r))) for a in (u, v) for s in (1, -1)]
+    if t == "dim":
+        return [("end", tuple(e["p1"])), ("end", tuple(e["p2"]))]
+    if t == "solid":
+        return solid_data(e)[2]
+    return []
+
+
+def transformed(e, fp, fv):
+    n = json.loads(json.dumps(e))
+    for k in ("p1", "p2", "o", "c"):
+        if k in n:
+            n[k] = list(fp(tuple(n[k])))
+    for k in ("pts", "v"):
+        if k in n:
+            n[k] = [list(fp(tuple(p))) for p in n[k]]
+    if "n" in n:
+        n["n"] = list(fv(tuple(n["n"])))
+    return n
+
+
+def is_profile(e):
+    return e["type"] == "circle" or (e["type"] == "pline" and e.get("closed") and len(e["pts"]) >= 3)
+
+
+def make_ext(pts, n, h, smooth):
+    pts = [tuple(p) for p in pts]
+    if dot(newell(pts), n) < 0:
+        pts = pts[::-1]
+    if h < 0:
+        pts = [add(p, mul(n, h)) for p in pts]
+        h = -h
+    return {"type": "solid", "kind": "ext", "pts": [list(p) for p in pts],
+            "n": list(n), "h": h, "smooth": smooth}
+
+
+def make_cone(c, r, n, h):
+    if h < 0:
+        n, h = neg(n), -h
+    return {"type": "solid", "kind": "cone", "c": list(c), "r": r, "n": list(n), "h": h}
+
+
+def to_indexed(e):
+    V, T, idx = [], [], {}
+
+    def vid(p):
+        key = (round(p[0], 6), round(p[1], 6), round(p[2], 6))
+        i = idx.get(key)
+        if i is None:
+            i = idx[key] = len(V)
+            V.append(p)
+        return i
+    for pts, _ in solid_data(e)[0]:
+        for a, b, c in triangulate(pts, newell(pts)):
+            ia, ib, ic = vid(a), vid(b), vid(c)
+            if len({ia, ib, ic}) == 3:
+                T.append((ia, ib, ic))
+    return V, T
+
+
+def solid_triangles(e):
+    out = []
+    for pts, _ in solid_data(e)[0]:
+        out += triangulate(pts, newell(pts))
+    return out
+
+
+def to_manifold(e):
+    V, T = to_indexed(e)
+    m = Manifold(Mesh(vert_properties=np.array(V, dtype=np.float32),
+                      tri_verts=np.array(T, dtype=np.uint32)))
+    if m.status().name != "NoError":
+        raise ValueError(f"solide non valide ({m.status().name})")
+    return m
+
+
+def from_manifold(m):
+    mm = m.to_mesh()
+    return {"type": "solid", "kind": "mesh",
+            "v": [[round(float(x), 6) for x in r[:3]] for r in mm.vert_properties],
+            "t": [[int(i) for i in t] for t in mm.tri_verts]}
+
+
+def normalize_entity(e):
+    for k in ("p1", "p2", "o", "c"):
+        if k in e and len(e[k]) == 2:
+            e[k] = [e[k][0], e[k][1], 0.0]
+    if "pts" in e:
+        e["pts"] = [p if len(p) == 3 else [p[0], p[1], 0.0] for p in e["pts"]]
+    if e["type"] == "circle" and "n" not in e:
+        e["n"] = [0.0, 0.0, 1.0]
+    return e
+
+
+# ================================================================ document
+
+class Document:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.entities = []
+        self.layers = {"0": "#ffffff", "Solides": "#7fb3e6", "Murs": "#ff6464",
+                       "Cotes": "#40d0ff", "Axes": "#ffd040"}
+        self.current_layer = "0"
+        self.undo_stack = []
+        self.path = None
+        self.dirty = False
+
+    def state(self):
+        return json.dumps({"layers": self.layers, "entities": self.entities})
+
+    def snapshot(self):
+        self.undo_stack.append(self.state())
+        del self.undo_stack[:-100]
+
+    def undo(self):
+        if not self.undo_stack:
+            return False
+        d = json.loads(self.undo_stack.pop())
+        self.layers, self.entities = d["layers"], d["entities"]
+        if self.current_layer not in self.layers:
+            self.current_layer = "0"
+        return True
+
+    def save(self, path):
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"format": "MiniCAD", "version": 2, "layers": self.layers,
+                       "entities": self.entities}, f)
+        self.path, self.dirty = path, False
+
+    def load(self, path):
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        self.reset()
+        self.layers = d.get("layers") or self.layers
+        self.entities = [normalize_entity(e) for e in d.get("entities", [])]
+        self.path = path
+
+
+# ================================================================ exports
+
+def to_aci(hexcolor):
+    c = QColor(hexcolor)
+    h, s, v = c.hsvHue(), c.hsvSaturationF(), c.valueF()
+    if s < 0.25 or h < 0:
+        return 7 if v > 0.6 else 8
+    hues = {1: 0, 2: 60, 3: 120, 4: 180, 5: 240, 6: 300}
+    return min(hues, key=lambda k: min(abs(h - hues[k]), 360 - abs(h - hues[k])))
+
+
+def export_dxf(doc, path):
+    out = []
+
+    def w(code, val):
+        out.append(f"{code}\n{val:.6f}" if isinstance(val, float) else f"{code}\n{val}")
+
+    def xyz(i, P):
+        w(10 + i, float(P[0])); w(20 + i, float(P[1])); w(30 + i, float(P[2]))
+
+    def common(layer):
+        w(8, layer)
+        w(62, to_aci(doc.layers.get(layer, "#ffffff")))
+
+    def line(a, b, layer):
+        w(0, "LINE"); common(layer); xyz(0, a); xyz(1, b)
+
+    def poly3d(pts, closed, layer):
+        w(0, "POLYLINE"); common(layer); w(66, 1); xyz(0, (0.0, 0.0, 0.0))
+        w(70, 8 | (1 if closed else 0))
+        for P in pts:
+            w(0, "VERTEX"); w(8, layer); xyz(0, P); w(70, 32)
+        w(0, "SEQEND"); w(8, layer)
+
+    w(0, "SECTION"); w(2, "ENTITIES")
+    for e in doc.entities:
+        layer, t = e.get("layer", "0"), e["type"]
+        if t == "line":
+            line(e["p1"], e["p2"], layer)
+        elif t == "pline":
+            poly3d(e["pts"], e.get("closed"), layer)
+        elif t == "circle":
+            if abs(e["n"][2]) > 0.999:
+                w(0, "CIRCLE"); common(layer); xyz(0, e["c"]); w(40, float(e["r"]))
+            else:
+                poly3d(circle_pts(tuple(e["c"]), e["r"], tuple(e["n"]), 64), True, layer)
+        elif t == "dim":
+            a, b, wn, wl, L = dim_points(e)
+            for s0, s1 in entity_wire(e):
+                line(s0, s1, layer)
+            ang = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
+            if ang > 90 or ang <= -90:
+                ang += 180
+            mid = mul(add(a, b), 0.5)
+            w(0, "TEXT"); common(layer); xyz(0, mid); w(40, DIM_TEXT_H)
+            w(1, fmt_len(L)); w(50, float(ang)); w(72, 1); xyz(1, mid)
+        elif t == "solid":
+            for A, B, C in solid_triangles(e):
+                w(0, "3DFACE"); common(layer)
+                xyz(0, A); xyz(1, B); xyz(2, C); xyz(3, C)
+    w(0, "ENDSEC"); w(0, "EOF")
+    with open(path, "w", encoding="ascii", errors="replace") as f:
+        f.write("\n".join(out) + "\n")
+
+
+def export_stl(doc, path):
+    lines, count = ["solid minicad"], 0
+    for e in doc.entities:
+        if e["type"] != "solid":
+            continue
+        for A, B, C in solid_triangles(e):
+            n = norm(cross(sub(B, A), sub(C, A)))
+            lines.append(f"facet normal {n[0]:.6e} {n[1]:.6e} {n[2]:.6e}\n outer loop")
+            for P in (A, B, C):
+                lines.append(f"  vertex {P[0]:.6e} {P[1]:.6e} {P[2]:.6e}")
+            lines.append(" endloop\nendfacet")
+            count += 1
+    lines.append("endsolid minicad")
+    if count:
+        with open(path, "w", encoding="ascii") as f:
+            f.write("\n".join(lines) + "\n")
+    return count
+
+
+# ================================================================ zone 3D
+
+class Canvas(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setCursor(Qt.BlankCursor)
+        self.setMinimumSize(400, 300)
+
+        self.s = 4.0
+        self.T = (0.0, 0.0, 0.0)
+        self.yaw, self.pitch = -90.0, 90.0
+        self.view_name = "Dessus"
+        self.update_view()
+        self._placed = False
+
+        self.elev = 0.0
+        self.grid_step, self.snap_step = 10.0, 5.0
+        self.grid_on, self.snap_on = True, False
+        self.ortho_on, self.osnap_on = False, True
+        self.shaded = True
+
+        self.mouse = QPointF(-100, -100)
+        self.mouse_in = False
+        self.cursor_w = (0.0, 0.0, 0.0)
+        self.snap_pt = self.snap_kind = None
+
+        self.tool = None
+        self.step = 0
+        self.pts, self.vals = [], []
+        self.plane = None
+        self.selecting = False
+        self.sub_phase = 0
+        self.keep = set()
+        self.profiles = []
+        self.last_point = None
+        self.last_cmd = None
+        self.selection = set()
+        self.drag, self.drag_last = None, None
+        self.box_start = self.box_end = None
+
+    @property
+    def doc(self):
+        return self.win.doc
+
+    # ---------------------------------------------------- caméra
+    def update_view(self):
+        a, b = math.radians(self.yaw), math.radians(self.pitch)
+        self.D = (math.cos(b) * math.cos(a), math.cos(b) * math.sin(a), math.sin(b))
+        self.R = (-math.sin(a), math.cos(a), 0.0)
+        self.U = cross(self.D, self.R)
+
+    def proj(self, P):
+        r = sub(P, self.T)
+        return QPointF(self.width() / 2 + self.s * dot(r, self.R),
+                       self.height() / 2 - self.s * dot(r, self.U))
+
+    def depth(self, P):
+        return dot(sub(P, self.T), self.D)
+
+    def screen_to_viewplane(self, q):
+        u = (q.x() - self.width() / 2) / self.s
+        v = (self.height() / 2 - q.y()) / self.s
+        return add(self.T, add(mul(self.R, u), mul(self.U, v)))
+
+    def horizontal_view(self):
+        return abs(self.D[2]) > 0.2
+
+    def default_plane(self):
+        if self.horizontal_view():
+            return (EX, EY, EZ, (0.0, 0.0, self.elev))
+        u = norm((self.R[0], self.R[1], 0.0))
+        return (u, EZ, cross(u, EZ), self.T)
+
+    def current_plane(self):
+        return self.plane if self.plane is not None else self.default_plane()
+
+    def unproject(self, q):
+        u, v, n, o = self.current_plane()
+        O = self.screen_to_viewplane(q)
+        den = dot(n, self.D)
+        if abs(den) < 1e-6:
+            return O
+        return sub(O, mul(self.D, (dot(n, O) - dot(n, o)) / den))
+
+    def home(self):
+        self.s = 4.0
+        if self.pitch < 89.9:
+            self.T = (40.0, 40.0, 0.0)
+            return
+        self.T = add(mul(self.R, (self.width() / 2 - 60) / self.s),
+                     mul(self.U, (self.height() / 2 - 60) / self.s))
+
+    def set_view(self, key):
+        self.yaw, self.pitch, self.view_name = VIEWS[key]
+        self.update_view()
+        self.zoom_extents()
+        self.win.update_status()
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if not self._placed:
+            self._placed = True
+            self.home()
+
+    # ---------------------------------------------------- accrochage
+    def is_height_step(self):
+        return (self.tool in ("BOX", "CYL", "CONE") and self.step == 2) or \
+               (self.tool == "EXT" and not self.selecting)
+
+    def compute_cursor(self, q):
+        self.snap_pt = self.snap_kind = None
+        height = self.is_height_step()
+        if self.osnap_on:
+            best = None
+            cands = [k for e in self.doc.entities for k in entity_snap_points(e)]
+            if not height:
+                cands += [("end", p) for p in self.pts]
+            for kind, pt in cands:
+                s = self.proj(pt)
+                d2 = (s.x() - q.x()) ** 2 + (s.y() - q.y()) ** 2
+                if d2 < 144 and (best is None or d2 < best[0]):
+                    best = (d2, pt, kind)
+            if best:
+                self.snap_pt, self.snap_kind = tuple(best[1]), best[2]
+                return self.snap_pt
+        w = self.unproject(q)
+        if self.snap_on:
+            n, st = self.current_plane()[2], self.snap_step
+            w = tuple(round(w[i] / st) * st if abs(n[i]) < 0.01 else w[i] for i in range(3))
+        base = self.pts[-1] if self.pts else None
+        if self.ortho_on and base is not None and self.tool not in ("RECT", "BOX") and not height:
+            d = sub(w, base)
+            i = max(range(3), key=lambda k: abs(d[k]))
+            w = tuple(base[k] + (d[k] if k == i else 0.0) for k in range(3))
+        return w
+
+    def height_ref(self):
+        n = self.current_plane()[2]
+        if self.tool == "BOX":
+            return centroid(self.vals[0]), n
+        if self.tool in ("CYL", "CONE"):
+            return self.pts[0], n
+        pts, n, _ = self.profile_data(self.doc.entities[self.profiles[0]])
+        return centroid(pts), n
+
+    def cur_height(self, q):
+        base, n = self.height_ref()
+        if self.snap_pt is not None:
+            return dot(sub(self.snap_pt, base), n)
+        b, z = self.proj(base), self.proj(add(base, n))
+        zx, zy = z.x() - b.x(), z.y() - b.y()
+        L2 = zx * zx + zy * zy
+        if L2 < (0.15 * self.s) ** 2:
+            return None
+        h = ((q.x() - b.x()) * zx + (q.y() - b.y()) * zy) / L2
+        if self.snap_on:
+            h = round(h / self.snap_step) * self.snap_step
+        return h
+
+    # ---------------------------------------------------- souris / clavier
+    def mousePressEvent(self, ev):
+        pos = ev.position()
+        mods = ev.modifiers()
+        if ev.button() == Qt.MiddleButton:
+            self.drag = "orbit" if mods & Qt.ShiftModifier else "pan"
+            self.drag_last = pos
+            return
+        if ev.button() == Qt.LeftButton and mods & Qt.ControlModifier:
+            self.drag, self.drag_last = "orbit", pos
+            return
+        if ev.button() == Qt.RightButton:
+            self.finish()
+            return
+        if ev.button() != Qt.LeftButton:
+            return
+        self.setFocus()
+        if self.tool and not self.selecting:
+            if self.is_height_step():
+                self.compute_cursor(pos)
+                h = self.cur_height(pos)
+                if h is None:
+                    self.win.log("Vue de dessus : tapez la hauteur, ou passez en vue ISO.")
+                else:
+                    self.apply_height(h)
+            else:
+                self.add_point(self.compute_cursor(pos))
+            return
+        idx = self.pick(pos)
+        if idx is not None:
+            if mods & Qt.ShiftModifier:
+                self.selection.discard(idx)
+            else:
+                self.selection.add(idx)
+        else:
+            self.box_start = self.box_end = pos
+        self.update()
+        self.win.update_status()
+
+    def mouseMoveEvent(self, ev):
+        pos = ev.position()
+        if self.drag:
+            dx, dy = pos.x() - self.drag_last.x(), pos.y() - self.drag_last.y()
+            self.drag_last = pos
+            if self.drag == "pan":
+                self.T = add(sub(self.T, mul(self.R, dx / self.s)), mul(self.U, dy / self.s))
+            else:
+                self.yaw -= dx * 0.4
+                self.pitch = max(-90.0, min(90.0, self.pitch + dy * 0.4))
+                self.view_name = "Orbite"
+                self.update_view()
+        self.mouse, self.mouse_in = pos, True
+        self.cursor_w = self.compute_cursor(pos)
+        if self.box_start is not None:
+            self.box_end = pos
+        self.win.update_status()
+        self.update()
+
+    def mouseReleaseEvent(self, ev):
+        if self.drag:
+            self.drag = None
+            return
+        if ev.button() != Qt.LeftButton or self.box_start is None:
+            return
+        a, b = self.box_start, self.box_end
+        shift = bool(ev.modifiers() & Qt.ShiftModifier)
+        if (b - a).manhattanLength() > 4:
+            rect = QRectF(a, b).normalized()
+            crossing = b.x() < a.x()
+            for i, e in enumerate(self.doc.entities):
+                pts = [self.proj(P) for pl in entity_wire(e) for P in pl]
+                if not pts:
+                    continue
+                bb = QRectF(QPointF(min(p.x() for p in pts), min(p.y() for p in pts)),
+                            QPointF(max(p.x() for p in pts), max(p.y() for p in pts)))
+                hit = rect.intersects(bb) or rect.contains(bb) if crossing else rect.contains(bb)
+                if hit:
+                    (self.selection.discard if shift else self.selection.add)(i)
+        elif not shift:
+            self.selection.clear()
+        self.box_start = self.box_end = None
+        self.win.update_status()
+        self.update()
+
+    def leaveEvent(self, ev):
+        self.mouse_in = False
+        self.update()
+
+    def wheelEvent(self, ev):
+        q = ev.position()
+        P = self.screen_to_viewplane(q)
+        self.s = max(1e-4, min(1e4, self.s * 1.2 ** (ev.angleDelta().y() / 120)))
+        u = (q.x() - self.width() / 2) / self.s
+        v = (self.height() / 2 - q.y()) / self.s
+        self.T = sub(P, add(mul(self.R, u), mul(self.U, v)))
+        self.update()
+
+    def keyPressEvent(self, ev):
+        k = ev.key()
+        if k == Qt.Key_Escape:
+            self.cancel()
+        elif k in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.win.submit("")
+        elif k == Qt.Key_Delete:
+            if self.selection:
+                self.erase_selection()
+        elif ev.text() and ev.text().isprintable() and not (
+                ev.modifiers() & (Qt.ControlModifier | Qt.AltModifier)):
+            self.win.cmd.setFocus()
+            self.win.cmd.insert(ev.text())
+        else:
+            super().keyPressEvent(ev)
+
+    # ---------------------------------------------------- sélection
+    def screen_dist(self, e, q):
+        best = 1e18
+        for pl in entity_wire(e):
+            sp = [self.proj(P) for P in pl]
+            for a, b in zip(sp, sp[1:]):
+                best = min(best, seg_dist2d(q, a, b))
+        if self.shaded and e["type"] == "solid" and best > 0:
+            for pts, _ in solid_data(e)[0]:
+                if dot(newell(pts), self.D) > 0 and \
+                        QPolygonF([self.proj(P) for P in pts]).containsPoint(q, Qt.OddEvenFill):
+                    return 0.0
+        return best
+
+    def pick(self, q):
+        best = None
+        for i, e in enumerate(self.doc.entities):
+            d = self.screen_dist(e, q)
+            if d < 6 and (best is None or d < best[0]):
+                best = (d, i)
+        return best[1] if best else None
+
+    def erase_selection(self):
+        if not self.selection:
+            return
+        self.doc.snapshot()
+        n = len(self.selection)
+        self.doc.entities = [e for i, e in enumerate(self.doc.entities) if i not in self.selection]
+        self.selection.clear()
+        self.win.log(f"{n} objet(s) effacé(s).")
+        self.win.changed()
+
+    # ---------------------------------------------------- commandes
+    def start(self, cmd):
+        self.end_tool(silent=True)
+        if cmd == "HELP":
+            self.win.log(HELP_TEXT)
+            return
+        if cmd in VIEWS:
+            self.set_view(cmd)
+            return
+        if cmd in ("SHADE", "WIRE"):
+            self.win.shade_act.setChecked(cmd == "SHADE")
+            return
+        self.last_cmd = cmd
+        if cmd == "UNDO":
+            self.win.undo()
+            return
+        if cmd == "ZOOMEXT":
+            self.zoom_extents()
+            return
+        self.tool, self.step, self.pts, self.vals = cmd, 0, [], []
+        if cmd in NEEDS_SEL:
+            if cmd == "SUB":
+                if self.selection:
+                    self.keep = set(self.selection)
+                    self.selection.clear()
+                    self.sub_phase = 2
+                else:
+                    self.sub_phase = 1
+                self.selecting = True
+            elif self.selection:
+                self.objects_chosen()
+                return
+            else:
+                self.selecting = True
+        self.prompt()
+        self.update()
+
+    def prompt(self):
+        if not self.tool:
+            return
+        if self.selecting:
+            txt = ("Solides à soustraire (Entrée pour valider) :" if self.tool == "SUB" and self.sub_phase == 2
+                   else "Solides à conserver (Entrée pour valider) :" if self.tool == "SUB"
+                   else "Choix des objets (clic ou cadre, Entrée pour valider) :")
+        else:
+            lst = PROMPTS[self.tool]
+            txt = lst[min(self.step, len(lst) - 1)]
+        self.win.set_prompt(f"{NAMES[self.tool]} — {txt}")
+
+    def objects_chosen(self):
+        t = self.tool
+        if not self.selection:
+            self.win.log("Aucun objet sélectionné.")
+            self.end_tool()
+            return
+        self.selecting = False
+        if t == "ERASE":
+            self.erase_selection()
+            self.end_tool()
+        elif t in ("UNION", "INTER"):
+            self.do_bool(t)
+        elif t == "SUB":
+            if self.sub_phase == 1:
+                self.keep = set(self.selection)
+                self.selection.clear()
+                self.sub_phase = 2
+                self.selecting = True
+                self.prompt()
+            else:
+                self.do_sub()
+        elif t == "EXT":
+            self.profiles = [i for i in sorted(self.selection) if is_profile(self.doc.entities[i])]
+            if not self.profiles:
+                self.win.log("EXTRUSION : sélectionnez des rectangles, polylignes fermées ou cercles.")
+                self.end_tool()
+                return
+            self.prompt()
+        else:
+            self.prompt()
+        self.update()
+
+    def commit(self, e):
+        e["layer"] = self.doc.current_layer
+        self.doc.snapshot()
+        self.doc.entities.append(e)
+        self.win.changed()
+
+    def rect_corners(self, a, c):
+        u, v, n, _ = self.current_plane()
+        d = sub(c, a)
+        du, dv = dot(d, u), dot(d, v)
+        return [a, add(a, mul(u, du)), add(a, add(mul(u, du), mul(v, dv))), add(a, mul(v, dv))], du, dv
+
+    def add_point(self, p):
+        p = (float(p[0]), float(p[1]), float(p[2]))
+        t = self.tool
+        if t == "ELEV":
+            self.set_elev(p[2])
+            return
+        if self.step == 0 and not self.pts and self.plane is None:
+            u, v, n, _ = self.default_plane()
+            self.plane = (u, v, n, p)
+        self.last_point = p
+        n = self.current_plane()[2]
+        if t == "LINE":
+            if self.pts:
+                self.commit({"type": "line", "p1": list(self.pts[-1]), "p2": list(p)})
+            self.pts.append(p)
+        elif t == "PLINE":
+            self.pts.append(p)
+        elif t == "RECT":
+            if not self.pts:
+                self.pts.append(p)
+            else:
+                corners, du, dv = self.rect_corners(self.pts[0], p)
+                if abs(du) > 1e-9 and abs(dv) > 1e-9:
+                    self.commit({"type": "pline", "closed": True, "pts": [list(c) for c in corners]})
+                self.end_tool()
+                return
+        elif t in ("CIRCLE", "SPHERE", "CYL", "CONE"):
+            if self.step == 0:
+                self.pts.append(p)
+                self.step = 1
+            else:
+                self.set_radius(dist(self.pts[0], p))
+                return
+        elif t == "BOX":
+            if self.step == 0:
+                self.pts.append(p)
+                self.step = 1
+            else:
+                corners, du, dv = self.rect_corners(self.pts[0], p)
+                if abs(du) < 1e-9 or abs(dv) < 1e-9:
+                    self.win.log("La base de la boîte doit avoir une longueur et une largeur.")
+                    return
+                self.vals = [corners]
+                self.step = 2
+        elif t == "DIM":
+            self.pts.append(p)
+            if len(self.pts) == 3:
+                p1, p2, o = self.pts
+                if dist(p1, p2) > 1e-9:
+                    self.commit({"type": "dim", "p1": list(p1), "p2": list(p2), "o": list(o)})
+                self.end_tool()
+                return
+        elif t in ("MOVE", "COPY"):
+            if not self.pts:
+                self.pts.append(p)
+            else:
+                d = sub(p, self.pts[0])
+                self.doc.snapshot()
+                fp, fv = (lambda P: add(P, d)), (lambda v: v)
+                if t == "MOVE":
+                    for i in self.selection:
+                        self.doc.entities[i] = transformed(self.doc.entities[i], fp, fv)
+                    self.win.changed()
+                    self.end_tool()
+                    return
+                for i in sorted(self.selection):
+                    self.doc.entities.append(transformed(self.doc.entities[i], fp, fv))
+                self.win.changed()
+        elif t == "ROTATE":
+            if not self.pts:
+                self.pts.append(p)
+            else:
+                b = self.pts[0]
+                self.do_rotate(math.degrees(math.atan2(p[1] - b[1], p[0] - b[0])))
+                return
+        if t in ("LINE", "PLINE", "DIM", "MOVE", "COPY", "ROTATE", "RECT"):
+            self.step = min(len(self.pts), len(PROMPTS[t]) - 1)
+        self.prompt()
+        self.update()
+
+    def set_radius(self, r):
+        if r <= 1e-9:
+            self.win.log("Le rayon doit être positif.")
+            return
+        t, c = self.tool, self.pts[0]
+        n = self.current_plane()[2]
+        if t == "CIRCLE":
+            self.commit({"type": "circle", "c": list(c), "r": r, "n": list(n)})
+            self.end_tool()
+        elif t == "SPHERE":
+            self.commit({"type": "solid", "kind": "sphere", "c": list(c), "r": r})
+            self.end_tool()
+        else:
+            self.vals = [r]
+            self.step = 2
+            self.prompt()
+            self.update()
+
+    def profile_data(self, e):
+        if e["type"] == "circle":
+            n = tuple(e["n"])
+            pts = circle_pts(tuple(e["c"]), e["r"], n)
+            smooth = True
+        else:
+            pts = [tuple(p) for p in e["pts"]]
+            n = norm(newell(pts))
+            smooth = False
+        if abs(n[2]) > 0.5:
+            if n[2] < 0:
+                n = neg(n)
+        elif dot(n, self.D) < 0:
+            n = neg(n)
+        return pts, n, smooth
+
+    def make_solid(self, h):
+        t, n = self.tool, self.current_plane()[2]
+        if t == "BOX":
+            return [make_ext(self.vals[0], n, h, False)]
+        if t == "CYL":
+            return [make_ext(circle_pts(self.pts[0], self.vals[0], n), n, h, True)]
+        if t == "CONE":
+            return [make_cone(self.pts[0], self.vals[0], n, h)]
+        out = []
+        for i in self.profiles:
+            pts, pn, sm = self.profile_data(self.doc.entities[i])
+            out.append(make_ext(pts, pn, h, sm))
+        return out
+
+    def apply_height(self, h):
+        if abs(h) < 1e-9:
+            self.win.log("La hauteur ne peut pas être nulle.")
+            return
+        solids = self.make_solid(h)
+        if self.tool == "EXT":
+            self.doc.snapshot()
+            for i, s in zip(self.profiles, solids):
+                s["layer"] = self.doc.entities[i].get("layer", "0")
+                self.doc.entities[i] = s
+            self.selection.clear()
+            self.win.log(f"{len(solids)} profil(s) extrudé(s).")
+            self.win.changed()
+        else:
+            self.commit(solids[0])
+        self.end_tool()
+
+    def do_rotate(self, deg):
+        b, ang = self.pts[0], math.radians(deg)
+        self.doc.snapshot()
+        for i in self.selection:
+            self.doc.entities[i] = transformed(self.doc.entities[i],
+                                               lambda P: rot_z(P, b, ang), lambda v: rotv_z(v, ang))
+        self.win.changed()
+        self.end_tool()
+
+    def set_elev(self, z):
+        self.elev = float(z)
+        self.win.log(f"Plan de travail à Z = {fmt_len(self.elev)}")
+        self.end_tool()
+        self.win.update_status()
+
+    def bool_ready(self):
+        if not HAS_MANIFOLD:
+            self.win.log("Opérations booléennes indisponibles : tapez  pip install numpy manifold3d")
+            self.end_tool()
+            return False
+        return True
+
+    def do_bool(self, op):
+        if not self.bool_ready():
+            return
+        ents = self.doc.entities
+        ids = [i for i in sorted(self.selection) if ents[i]["type"] == "solid"]
+        if len(ids) < 2:
+            self.win.log("Sélectionnez au moins 2 solides.")
+            self.end_tool()
+            return
+        try:
+            ms = [to_manifold(ents[i]) for i in ids]
+            res = ms[0]
+            for m in ms[1:]:
+                res = res + m if op == "UNION" else res ^ m
+        except Exception as ex:
+            self.win.log(f"Échec de l'opération : {ex}")
+            self.end_tool()
+            return
+        if res.is_empty():
+            self.win.log("Résultat vide : les solides ne se chevauchent pas.")
+            self.end_tool()
+            return
+        new = from_manifold(res)
+        new["layer"] = ents[ids[0]].get("layer", "0")
+        self.doc.snapshot()
+        self.doc.entities = [e for i, e in enumerate(ents) if i not in ids] + [new]
+        self.selection.clear()
+        self.win.log(f"{NAMES[op]} de {len(ids)} solides terminée.")
+        self.win.changed()
+        self.end_tool()
+
+    def do_sub(self):
+        if not self.bool_ready():
+            return
+        ents = self.doc.entities
+        keep = [i for i in sorted(self.keep) if ents[i]["type"] == "solid"]
+        cut = [i for i in sorted(self.selection) if ents[i]["type"] == "solid" and i not in self.keep]
+        if not keep or not cut:
+            self.win.log("Il faut au moins un solide à conserver et un solide à soustraire.")
+            self.end_tool()
+            return
+        try:
+            tool = to_manifold(ents[cut[0]])
+            for i in cut[1:]:
+                tool = tool + to_manifold(ents[i])
+            results = {i: to_manifold(ents[i]) - tool for i in keep}
+        except Exception as ex:
+            self.win.log(f"Échec de l'opération : {ex}")
+            self.end_tool()
+            return
+        self.doc.snapshot()
+        new_list = []
+        for i, e in enumerate(ents):
+            if i in cut:
+                continue
+            if i in results:
+                if results[i].is_empty():
+                    continue
+                ne = from_manifold(results[i])
+                ne["layer"] = e.get("layer", "0")
+                new_list.append(ne)
+            else:
+                new_list.append(e)
+        self.doc.entities = new_list
+        self.selection.clear()
+        self.keep = set()
+        self.win.log("SOUSTRACTION terminée.")
+        self.win.changed()
+        self.end_tool()
+
+    def finish(self):
+        if self.selecting:
+            self.objects_chosen()
+            return
+        if self.tool == "PLINE" and len(self.pts) >= 2:
+            self.commit({"type": "pline", "closed": False, "pts": [list(q) for q in self.pts]})
+        self.end_tool()
+
+    def end_tool(self, silent=False):
+        if self.tool in ("MOVE", "COPY", "ROTATE", "EXT", "UNION", "INTER", "SUB"):
+            self.selection.clear()
+            self.win.update_status()
+        self.tool, self.step, self.pts, self.vals = None, 0, [], []
+        self.plane, self.selecting, self.sub_phase, self.profiles = None, False, 0, []
+        if not silent:
+            self.win.set_prompt("Commande :")
+        self.update()
+
+    def cancel(self):
+        if self.tool:
+            self.win.log("*Annulé*")
+            self.keep = set()
+            self.end_tool()
+        elif self.selection:
+            self.selection.clear()
+            self.update()
+            self.win.update_status()
+
+    def work_z(self):
+        if self.plane is not None and abs(self.plane[2][2]) > 0.999:
+            return self.plane[3][2]
+        return self.elev
+
+    def parse_point(self, t):
+        rel = t.startswith("@")
+        s = t[1:] if rel else t
+        base = self.last_point or (0.0, 0.0, self.elev)
+        if rel and not s:
+            return base
+        try:
+            if "<" in s:
+                d, a = s.split("<")
+                d, a = float(d), math.radians(float(a))
+                v = (d * math.cos(a), d * math.sin(a), 0.0)
+                return add(base, v) if rel else (v[0], v[1], self.work_z())
+            if "," in s:
+                parts = [float(x) for x in s.split(",")]
+                if len(parts) == 2:
+                    return add(base, (parts[0], parts[1], 0.0)) if rel else (parts[0], parts[1], self.work_z())
+                if len(parts) == 3:
+                    return add(base, tuple(parts)) if rel else tuple(parts)
+        except ValueError:
+            return None
+        return None
+
+    def handle_input(self, text):
+        t = text.strip()
+        up = t.upper()
+        if not t:
+            if self.tool:
+                self.finish()
+            elif self.last_cmd:
+                self.start(self.last_cmd)
+            return
+        if self.tool and not self.selecting:
+            if self.tool == "PLINE" and up in ("C", "CLORE"):
+                if len(self.pts) >= 3:
+                    self.commit({"type": "pline", "closed": True, "pts": [list(q) for q in self.pts]})
+                self.end_tool()
+                return
+            try:
+                v = float(t)
+            except ValueError:
+                v = None
+            if v is not None:
+                if self.is_height_step():
+                    self.apply_height(v)
+                    return
+                if self.tool == "ELEV":
+                    self.set_elev(v)
+                    return
+                if self.tool == "ROTATE" and self.pts:
+                    self.do_rotate(v)
+                    return
+                if self.tool in ("CIRCLE", "SPHERE", "CYL", "CONE") and self.step == 1:
+                    self.set_radius(v)
+                    return
+                if self.pts and self.tool in ("LINE", "PLINE", "DIM", "MOVE", "COPY"):
+                    base = self.pts[-1]
+                    d = sub(self.cursor_w, base)
+                    u = norm(d) if length(d) > 1e-9 else EX
+                    self.add_point(add(base, mul(u, v)))
+                    return
+            p = self.parse_point(t)
+            if p is not None:
+                self.add_point(p)
+                return
+        if up in COMMANDS:
+            self.start(COMMANDS[up])
+        elif self.tool:
+            self.win.log("Point ou valeur non valide.")
+        else:
+            self.win.log(f"Commande inconnue : « {t} ». Tapez AIDE.")
+
+    def zoom_extents(self):
+        pts = [P for e in self.doc.entities for pl in entity_wire(e) for P in pl]
+        if not pts:
+            self.home()
+            self.update()
+            return
+        us = [dot(P, self.R) for P in pts]
+        vs = [dot(P, self.U) for P in pts]
+        du, dv = max(max(us) - min(us), 1e-6), max(max(vs) - min(vs), 1e-6)
+        self.s = max(1e-4, min(1e4, 0.8 * min(self.width() / du, self.height() / dv)))
+        C3 = tuple((min(P[i] for P in pts) + max(P[i] for P in pts)) / 2 for i in range(3))
+        cu, cv = (min(us) + max(us)) / 2, (min(vs) + max(vs)) / 2
+        self.T = add(C3, add(mul(self.R, cu - dot(C3, self.R)), mul(self.U, cv - dot(C3, self.U))))
+        self.update()
+
+    # ---------------------------------------------------- rendu
+    def layer_color(self, e):
+        return QColor(self.doc.layers.get(e.get("layer", "0"), "#ffffff"))
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), BG)
+        if self.grid_on:
+            self.draw_grid(p)
+        self.draw_origin(p)
+        ents = self.doc.entities
+        if self.shaded:
+            self.draw_shaded(p)
+        for i, e in enumerate(ents):
+            if e["type"] == "solid" and self.shaded:
+                continue
+            self.draw_entity(p, e, QPen(self.layer_color(e), 1.0))
+        sel_pen = QPen(SEL_COLOR, 1.6, Qt.DashLine)
+        for i in self.selection | (self.keep if self.tool == "SUB" else set()):
+            if i < len(ents):
+                self.draw_entity(p, ents[i], sel_pen)
+        self.draw_preview(p)
+        self.draw_box(p)
+        if self.mouse_in:
+            self.draw_cursor(p)
+        self.draw_ucs(p)
+        p.end()
+
+    def draw_grid(self, p):
+        if not self.horizontal_view():
+            return
+        z = self.elev
+        corners = []
+        for q in (QPointF(0, 0), QPointF(self.width(), 0), QPointF(0, self.height()),
+                  QPointF(self.width(), self.height())):
+            O = self.screen_to_viewplane(q)
+            corners.append(sub(O, mul(self.D, (O[2] - z) / self.D[2])))
+        x0, x1 = min(c[0] for c in corners), max(c[0] for c in corners)
+        y0, y1 = min(c[1] for c in corners), max(c[1] for c in corners)
+        step = self.grid_step
+        while step * self.s < 12:
+            step *= 5
+        while step * self.s > 120:
+            step /= 5
+        while (x1 - x0) / step > 200 or (y1 - y0) / step > 200:
+            step *= 5
+        minor, major = QPen(GRID_MINOR, 1), QPen(GRID_MAJOR, 1)
+        for i in range(math.floor(x0 / step), math.ceil(x1 / step) + 1):
+            p.setPen(major if i % 5 == 0 else minor)
+            p.drawLine(self.proj((i * step, y0, z)), self.proj((i * step, y1, z)))
+        for j in range(math.floor(y0 / step), math.ceil(y1 / step) + 1):
+            p.setPen(major if j % 5 == 0 else minor)
+            p.drawLine(self.proj((x0, j * step, z)), self.proj((x1, j * step, z)))
+
+    def axis_screen(self, axis, px):
+        dx, dy = dot(axis, self.R), -dot(axis, self.U)
+        return QPointF(dx * px, dy * px), math.hypot(dx, dy)
+
+    def draw_origin(self, p):
+        o = self.proj((0.0, 0.0, 0.0))
+        for axis, col in ((EX, QColor(220, 70, 70)), (EY, QColor(70, 200, 100)), (EZ, QColor(80, 140, 255))):
+            v, L = self.axis_screen(axis, 30)
+            if L > 0.05:
+                p.setPen(QPen(col, 2))
+                p.drawLine(o, o + v)
+
+    def draw_ucs(self, p):
+        o = QPointF(55, self.height() - 55)
+        f = QFont()
+        f.setPixelSize(12)
+        f.setBold(True)
+        p.setFont(f)
+        for axis, col, lab in ((EX, QColor(230, 80, 80), "X"), (EY, QColor(80, 220, 110), "Y"),
+                               (EZ, QColor(90, 150, 255), "Z")):
+            v, L = self.axis_screen(axis, 38)
+            if L > 0.05:
+                p.setPen(QPen(col, 2.5))
+                p.drawLine(o, o + v)
+                p.drawText(o + v * 1.15 + QPointF(-4, 5), lab)
+        p.setPen(QColor(170, 180, 190))
+        p.drawText(QPointF(100, self.height() - 12), f"{self.view_name}  ·  {'Ombré' if self.shaded else 'Filaire'}")
+
+    def draw_shaded(self, p):
+        L = norm(add(add(mul(self.D, 0.55), mul(self.U, 0.65)), mul(self.R, -0.35)))
+        items = []
+        for e in self.doc.entities:
+            if e["type"] != "solid":
+                continue
+            col = self.layer_color(e)
+            rgb = (col.red(), col.green(), col.blue())
+            for pts, fe in solid_data(e)[0]:
+                nr = norm(newell(pts))
+                if dot(nr, self.D) <= 1e-9:
+                    continue
+                dep = sum(self.depth(P) for P in pts) / len(pts)
+                k = 0.28 + 0.72 * max(0.0, dot(nr, L))
+                items.append((dep, pts, fe, k, rgb))
+        items.sort(key=lambda it: it[0])
+        edge_pen = QPen(EDGE_COLOR, 1.2)
+        for dep, pts, fe, k, rgb in items:
+            col = QColor(int(rgb[0] * k), int(rgb[1] * k), int(rgb[2] * k))
+            sp = [self.proj(P) for P in pts]
+            p.setPen(QPen(col, 1))
+            p.setBrush(col)
+            p.drawPolygon(QPolygonF(sp))
+            if any(fe):
+                p.setPen(edge_pen)
+                m = len(sp)
+                for j in range(m):
+                    if fe[j]:
+                        p.drawLine(sp[j], sp[(j + 1) % m])
+        p.setBrush(Qt.NoBrush)
+
+    def draw_wire(self, p, polylines, pen):
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        for pl in polylines:
+            if len(pl) >= 2:
+                p.drawPolyline(QPolygonF([self.proj(P) for P in pl]))
+
+    def draw_entity(self, p, e, pen):
+        if e["type"] == "dim":
+            self.draw_dim(p, e, pen)
+        else:
+            self.draw_wire(p, entity_wire(e), pen)
+
+    def draw_dim(self, p, e, pen):
+        a, b, wn, wl, L = dim_points(e)
+        if L == 0:
+            return
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        gap, ext = min(1.0, wl), 1.5
+        for q, r in ((tuple(e["p1"]), a), (tuple(e["p2"]), b)):
+            p.drawLine(self.proj(add(q, mul(wn, gap))), self.proj(add(r, mul(wn, ext))))
+        A, B = self.proj(a), self.proj(b)
+        p.drawLine(A, B)
+        Ls = math.hypot(B.x() - A.x(), B.y() - A.y())
+        if Ls < 1:
+            return
+        ux, uy = (B.x() - A.x()) / Ls, (B.y() - A.y()) / Ls
+        size = min(DIM_ARROW * self.s, Ls / 3)
+        p.setBrush(pen.color())
+        for tip, sx in ((A, 1), (B, -1)):
+            vx, vy, w = ux * sx, uy * sx, size * 0.3
+            p.drawPolygon(QPolygonF([tip,
+                                     QPointF(tip.x() + vx * size - vy * w, tip.y() + vy * size + vx * w),
+                                     QPointF(tip.x() + vx * size + vy * w, tip.y() + vy * size - vx * w)]))
+        p.setBrush(Qt.NoBrush)
+        px = max(9, int(DIM_TEXT_H * self.s))
+        font = QFont("Arial")
+        font.setPixelSize(px)
+        ang = math.degrees(math.atan2(B.y() - A.y(), B.x() - A.x()))
+        if ang > 90:
+            ang -= 180
+        elif ang <= -90:
+            ang += 180
+        txt = fmt_len(L)
+        p.save()
+        p.translate((A + B) / 2)
+        p.rotate(ang)
+        p.setFont(font)
+        fm = p.fontMetrics()
+        p.drawText(QPointF(-fm.horizontalAdvance(txt) / 2, -fm.descent() - 0.3 * px), txt)
+        p.restore()
+
+    def draw_preview(self, p):
+        if not self.tool or self.selecting:
+            return
+        c, t = self.cursor_w, self.tool
+        pen = QPen(PREVIEW_COLOR, 1, Qt.DashLine)
+        wires = []
+        if self.is_height_step():
+            h = self.cur_height(self.mouse)
+            if h is not None and abs(h) > 1e-9:
+                for s in self.make_solid(h):
+                    wires += build_solid(s)[1]
+                base, n = self.height_ref()
+                wires.append([base, add(base, mul(n, h))])
+            elif t == "BOX":
+                wires.append(self.vals[0] + [self.vals[0][0]])
+            elif t in ("CYL", "CONE"):
+                cp = circle_pts(self.pts[0], self.vals[0], self.current_plane()[2])
+                wires.append(cp + [cp[0]])
+        elif not self.pts:
+            return
+        elif t in ("LINE", "PLINE"):
+            wires.append(self.pts + [c])
+        elif t in ("RECT", "BOX"):
+            corners, _, _ = self.rect_corners(self.pts[0], c)
+            wires.append(corners + [corners[0]])
+        elif t in ("CIRCLE", "CYL", "CONE"):
+            cp = circle_pts(self.pts[0], max(dist(self.pts[0], c), 1e-9), self.current_plane()[2])
+            wires += [cp + [cp[0]], [self.pts[0], c]]
+        elif t == "SPHERE":
+            r = dist(self.pts[0], c)
+            if r > 1e-9:
+                wires += build_solid({"kind": "sphere", "c": self.pts[0], "r": r})[1]
+        elif t == "DIM":
+            if len(self.pts) == 1:
+                wires.append([self.pts[0], c])
+            else:
+                self.draw_dim(p, {"p1": self.pts[0], "p2": self.pts[1], "o": c}, QPen(PREVIEW_COLOR, 1))
+        elif t in ("MOVE", "COPY", "ROTATE"):
+            b = self.pts[0]
+            if t == "ROTATE":
+                ang = math.atan2(c[1] - b[1], c[0] - b[0])
+                f = (lambda P: rot_z(P, b, ang))
+            else:
+                d = sub(c, b)
+                f = (lambda P: add(P, d))
+            for i in self.selection:
+                wires += [[f(P) for P in pl] for pl in entity_wire(self.doc.entities[i])]
+            wires.append([b, c])
+        self.draw_wire(p, wires, pen)
+
+    def draw_box(self, p):
+        if self.box_start is None:
+            return
+        a, b = self.box_start, self.box_end
+        if b.x() < a.x():
+            p.setPen(QPen(QColor(90, 220, 120), 1, Qt.DashLine))
+            p.setBrush(QColor(90, 220, 120, 40))
+        else:
+            p.setPen(QPen(QColor(90, 150, 255), 1))
+            p.setBrush(QColor(90, 150, 255, 40))
+        p.drawRect(QRectF(a, b).normalized())
+        p.setBrush(Qt.NoBrush)
+
+    def draw_cursor(self, p):
+        working = self.tool and not self.selecting and not self.is_height_step()
+        q = self.proj(self.cursor_w) if working else self.mouse
+        if self.pitch > 89.9:
+            p.setPen(QPen(CROSS_COLOR, 1))
+            p.drawLine(QPointF(0, q.y()), QPointF(self.width(), q.y()))
+            p.drawLine(QPointF(q.x(), 0), QPointF(q.x(), self.height()))
+        else:
+            for axis, col in ((EX, QColor(230, 90, 90)), (EY, QColor(90, 220, 120)), (EZ, QColor(100, 160, 255))):
+                v, L = self.axis_screen(axis, 45)
+                if L > 0.05:
+                    p.setPen(QPen(col, 1))
+                    p.drawLine(q - v, q + v)
+        if not working:
+            p.setPen(QPen(CROSS_COLOR, 1))
+            p.drawRect(QRectF(q.x() - 4, q.y() - 4, 8, 8))
+        if self.snap_pt is not None:
+            s = self.proj(self.snap_pt)
+            p.setPen(QPen(SNAP_COLOR, 2))
+            k = 6
+            if self.snap_kind == "end":
+                p.drawRect(QRectF(s.x() - k, s.y() - k, 2 * k, 2 * k))
+            elif self.snap_kind == "mid":
+                p.drawPolygon(QPolygonF([QPointF(s.x(), s.y() - k), QPointF(s.x() + k, s.y() + k),
+                                         QPointF(s.x() - k, s.y() + k)]))
+            elif self.snap_kind == "cen":
+                p.drawEllipse(s, k, k)
+            else:
+                p.drawPolygon(QPolygonF([QPointF(s.x(), s.y() - k), QPointF(s.x() + k, s.y()),
+                                         QPointF(s.x(), s.y() + k), QPointF(s.x() - k, s.y())]))
+
+
+# ================================================================ interface
+
+class CmdLine(QLineEdit):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+
+    def keyPressEvent(self, ev):
+        k = ev.key()
+        if k == Qt.Key_Escape:
+            self.clear()
+            self.win.canvas.cancel()
+            self.win.canvas.setFocus()
+        elif k in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.win.submit(self.text())
+        else:
+            super().keyPressEvent(ev)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.doc = Document()
+        self.canvas = Canvas(self)
+
+        self.history = QPlainTextEdit()
+        self.history.setReadOnly(True)
+        self.history.setFixedHeight(95)
+        self.history.setFocusPolicy(Qt.NoFocus)
+        self.prompt_label = QLabel("Commande :")
+        self.cmd = CmdLine(self)
+        mono = QFont("Consolas")
+        mono.setStyleHint(QFont.Monospace)
+        for wdg in (self.history, self.prompt_label, self.cmd):
+            wdg.setFont(mono)
+        row = QHBoxLayout()
+        row.addWidget(self.prompt_label)
+        row.addWidget(self.cmd, 1)
+        lay = QVBoxLayout()
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+        lay.addWidget(self.canvas, 1)
+        lay.addWidget(self.history)
+        lay.addLayout(row)
+        central = QWidget()
+        central.setLayout(lay)
+        self.setCentralWidget(central)
+
+        self.build_menus()
+        self.build_status()
+        self.resize(1300, 850)
+        self.update_title()
+        self.log("Bienvenue dans MiniCAD 3D. Tapez AIDE (ou F1) pour la liste des commandes.")
+        if not HAS_MANIFOLD:
+            self.log("Info : pour UNION/SOUSTRACTION/INTERSECTION, installez  pip install numpy manifold3d")
+        self.canvas.setFocus()
+
+    def act(self, text, slot, shortcut=None, checkable=False, checked=False):
+        a = QAction(text, self)
+        if shortcut:
+            a.setShortcut(QKeySequence(shortcut))
+        if checkable:
+            a.setCheckable(True)
+            a.setChecked(checked)
+            a.toggled.connect(slot)
+        else:
+            a.triggered.connect(slot)
+        return a
+
+    def cmd_act(self, label, cmd):
+        return self.act(label, lambda _=False, c=cmd: self.run(c))
+
+    def build_menus(self):
+        mb = self.menuBar()
+        f = mb.addMenu("&Fichier")
+        f.addAction(self.act("Nouveau", self.new_file, "Ctrl+N"))
+        f.addAction(self.act("Ouvrir…", self.open_file, "Ctrl+O"))
+        f.addAction(self.act("Enregistrer", self.save_file, "Ctrl+S"))
+        f.addAction(self.act("Enregistrer sous…", self.save_file_as, "Ctrl+Shift+S"))
+        f.addSeparator()
+        f.addAction(self.act("Exporter en DXF (3D)…", self.export_dxf))
+        f.addAction(self.act("Exporter en STL (impression 3D)…", self.export_stl))
+        f.addSeparator()
+        f.addAction(self.act("Quitter", self.close))
+
+        e = mb.addMenu("&Édition")
+        e.addAction(self.act("Annuler", self.undo, "Ctrl+Z"))
+        e.addAction(self.act("Effacer la sélection (Suppr)", self.canvas.erase_selection))
+        e.addAction(self.act("Tout sélectionner", self.select_all, "Ctrl+A"))
+        e.addAction(self.act("Mettre la sélection sur le calque courant", self.selection_to_layer))
+
+        tb1 = QToolBar("Dessin")
+        tb1.setMovable(False)
+        self.addToolBar(tb1)
+        d = mb.addMenu("&Dessin")
+        for label, cmd in (("Ligne", "LINE"), ("Polyligne", "PLINE"), ("Rectangle", "RECT"),
+                           ("Cercle", "CIRCLE"), ("Cote", "DIM")):
+            a = self.cmd_act(label, cmd)
+            d.addAction(a)
+            tb1.addAction(a)
+        tb1.addSeparator()
+        m = mb.addMenu("&Modification")
+        for label, cmd in (("Déplacer", "MOVE"), ("Copier", "COPY"), ("Rotation", "ROTATE"),
+                           ("Effacer", "ERASE")):
+            a = self.cmd_act(label, cmd)
+            m.addAction(a)
+            tb1.addAction(a)
+        tb1.addSeparator()
+        tb1.addWidget(QLabel(" Calque : "))
+        self.layer_combo = QComboBox()
+        self.layer_combo.setMinimumWidth(130)
+        self.layer_combo.currentTextChanged.connect(self.set_layer)
+        tb1.addWidget(self.layer_combo)
+        tb1.addAction(self.act("+ Calque", self.new_layer))
+        self.refresh_layers()
+
+        self.addToolBarBreak()
+        tb2 = QToolBar("Modélisation 3D")
+        tb2.setMovable(False)
+        self.addToolBar(tb2)
+        s = mb.addMenu("Modé&lisation")
+        for label, cmd in (("Boîte", "BOX"), ("Cylindre", "CYL"), ("Cône", "CONE"),
+                           ("Sphère", "SPHERE"), ("Extrusion", "EXT")):
+            a = self.cmd_act(label, cmd)
+            s.addAction(a)
+            tb2.addAction(a)
+        s.addSeparator()
+        tb2.addSeparator()
+        for label, cmd in (("Union", "UNION"), ("Soustraction", "SUB"), ("Intersection", "INTER")):
+            a = self.cmd_act(label, cmd)
+            s.addAction(a)
+            tb2.addAction(a)
+        s.addSeparator()
+        el = self.cmd_act("Élévation du plan", "ELEV")
+        s.addAction(el)
+        tb2.addSeparator()
+        tb2.addAction(el)
+
+        tb2.addSeparator()
+        v = mb.addMenu("&Affichage")
+        for label, cmd in (("Dessus", "V_TOP"), ("Face", "V_FRONT"), ("Droite", "V_RIGHT"),
+                           ("Iso SE", "V_ISOSE"), ("Iso SO", "V_ISOSW")):
+            a = self.cmd_act(label, cmd)
+            v.addAction(a)
+            tb2.addAction(a)
+        za = self.cmd_act("Zoom étendu", "ZOOMEXT")
+        v.addAction(za)
+        tb2.addAction(za)
+        self.shade_act = self.act("Ombré", self.set_shaded, "F6", True, True)
+        v.addAction(self.shade_act)
+        tb2.addAction(self.shade_act)
+
+        h = mb.addMenu("&Aide")
+        h.addAction(self.act("Commandes", lambda: self.log(HELP_TEXT), "F1"))
+
+        self.toggles = {
+            "osnap": self.act("ACCROBJ", lambda on: self.toggle("osnap_on", on), "F3", True, True),
+            "grid": self.act("GRILLE", lambda on: self.toggle("grid_on", on), "F7", True, True),
+            "ortho": self.act("ORTHO", lambda on: self.toggle("ortho_on", on), "F8", True, False),
+            "snap": self.act("RESOL", lambda on: self.toggle("snap_on", on), "F9", True, False),
+        }
+        for a in self.toggles.values():
+            self.addAction(a)
+
+    def build_status(self):
+        sb = self.statusBar()
+        self.coord_label = QLabel()
+        self.coord_label.setMinimumWidth(420)
+        sb.addWidget(self.coord_label)
+        for key in ("snap", "grid", "ortho", "osnap"):
+            b = QToolButton()
+            b.setDefaultAction(self.toggles[key])
+            sb.addPermanentWidget(b)
+
+    def set_shaded(self, on):
+        self.canvas.shaded = on
+        self.canvas.update()
+
+    def toggle(self, attr, value):
+        setattr(self.canvas, attr, value)
+        self.log(f"<{attr.replace('_on', '').upper()} {'activé' if value else 'désactivé'}>")
+        self.canvas.update()
+
+    def run(self, cmd):
+        self.canvas.start(cmd)
+        self.canvas.setFocus()
+
+    def submit(self, text):
+        self.history.appendPlainText(f"{self.prompt_label.text()} {text}")
+        self.cmd.clear()
+        self.canvas.handle_input(text)
+        self.canvas.setFocus()
+
+    def set_prompt(self, text):
+        self.prompt_label.setText(text)
+
+    def log(self, text):
+        self.history.appendPlainText(text)
+
+    def update_status(self):
+        x, y, z = self.canvas.cursor_w
+        n = len(self.canvas.selection)
+        self.coord_label.setText(f"X {x:9.2f}  Y {y:9.2f}  Z {z:9.2f}   ·  Élév {fmt_len(self.canvas.elev)}"
+                                 + (f"   ·  {n} sélectionné(s)" if n else ""))
+
+    def changed(self):
+        self.doc.dirty = True
+        self.update_title()
+        self.canvas.update()
+
+    def update_title(self):
+        name = self.doc.path.replace("\\", "/").split("/")[-1] if self.doc.path else "Sans titre"
+        self.setWindowTitle(f"{name}{' *' if self.doc.dirty else ''} — {APP_NAME}")
+
+    def undo(self):
+        if self.doc.undo():
+            self.canvas.selection.clear()
+            self.refresh_layers()
+            self.log("Annulé.")
+            self.changed()
+        else:
+            self.log("Rien à annuler.")
+
+    def select_all(self):
+        self.canvas.selection = set(range(len(self.doc.entities)))
+        self.canvas.update()
+        self.update_status()
+
+    def selection_to_layer(self):
+        if not self.canvas.selection:
+            return
+        self.doc.snapshot()
+        for i in self.canvas.selection:
+            self.doc.entities[i]["layer"] = self.doc.current_layer
+        self.changed()
+
+    def refresh_layers(self):
+        self.layer_combo.blockSignals(True)
+        self.layer_combo.clear()
+        for name, color in self.doc.layers.items():
+            pm = QPixmap(12, 12)
+            pm.fill(QColor(color))
+            self.layer_combo.addItem(QIcon(pm), name)
+        self.layer_combo.setCurrentText(self.doc.current_layer)
+        self.layer_combo.blockSignals(False)
+
+    def set_layer(self, name):
+        if name in self.doc.layers:
+            self.doc.current_layer = name
+        self.canvas.setFocus()
+
+    def new_layer(self):
+        name, ok = QInputDialog.getText(self, "Nouveau calque", "Nom du calque :")
+        name = name.strip()
+        if not ok or not name:
+            return
+        if name in self.doc.layers:
+            QMessageBox.information(self, APP_NAME, "Ce calque existe déjà.")
+            return
+        color = QColorDialog.getColor(QColor("#ffffff"), self, "Couleur du calque")
+        if not color.isValid():
+            return
+        self.doc.snapshot()
+        self.doc.layers[name] = color.name()
+        self.doc.current_layer = name
+        self.refresh_layers()
+        self.changed()
+
+    def maybe_save(self):
+        if not self.doc.dirty:
+            return True
+        r = QMessageBox.question(self, APP_NAME, "Enregistrer les modifications ?",
+                                 QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
+        if r == QMessageBox.Save:
+            return self.save_file()
+        return r == QMessageBox.Discard
+
+    def new_file(self):
+        if self.maybe_save():
+            self.doc.reset()
+            self.canvas.selection.clear()
+            self.canvas.end_tool()
+            self.refresh_layers()
+            self.update_title()
+            self.canvas.zoom_extents()
+
+    def open_file(self):
+        if not self.maybe_save():
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Ouvrir", "", FILE_FILTER)
+        if not path:
+            return
+        try:
+            self.doc.load(path)
+        except Exception as ex:
+            QMessageBox.critical(self, APP_NAME, f"Impossible d'ouvrir le fichier :\n{ex}")
+            return
+        self.canvas.selection.clear()
+        self.refresh_layers()
+        self.update_title()
+        self.canvas.zoom_extents()
+        self.log(f"Ouvert : {path}")
+
+    def save_file(self):
+        if not self.doc.path:
+            return self.save_file_as()
+        try:
+            self.doc.save(self.doc.path)
+        except Exception as ex:
+            QMessageBox.critical(self, APP_NAME, f"Échec de l'enregistrement :\n{ex}")
+            return False
+        self.update_title()
+        self.log(f"Enregistré : {self.doc.path}")
+        return True
+
+    def save_file_as(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Enregistrer sous", "dessin.mcad", FILE_FILTER)
+        if not path:
+            return False
+        if not path.lower().endswith(".mcad"):
+            path += ".mcad"
+        self.doc.path = path
+        return self.save_file()
+
+    def export_dxf(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Exporter en DXF", "dessin.dxf", "DXF (*.dxf)")
+        if not path:
+            return
+        if not path.lower().endswith(".dxf"):
+            path += ".dxf"
+        try:
+            export_dxf(self.doc, path)
+            self.log(f"Exporté en DXF : {path}")
+        except Exception as ex:
+            QMessageBox.critical(self, APP_NAME, f"Échec de l'export :\n{ex}")
+
+    def export_stl(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Exporter en STL", "modele.stl", "STL (*.stl)")
+        if not path:
+            return
+        if not path.lower().endswith(".stl"):
+            path += ".stl"
+        try:
+            n = export_stl(self.doc, path)
+        except Exception as ex:
+            QMessageBox.critical(self, APP_NAME, f"Échec de l'export :\n{ex}")
+            return
+        self.log(f"Exporté en STL : {path} ({n} triangles)" if n else "Aucun solide à exporter.")
+
+    def closeEvent(self, ev):
+        if self.maybe_save():
+            ev.accept()
+        else:
+            ev.ignore()
+
+
+def main():
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MiniCAD3D")
+        except Exception:
+            pass
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setStyle("Fusion")
+    pal = QPalette()
+    for role, col in ((QPalette.Window, "#2b3038"), (QPalette.WindowText, "#e6e6e6"),
+                      (QPalette.Base, "#1e2329"), (QPalette.AlternateBase, "#2b3038"),
+                      (QPalette.Text, "#e6e6e6"), (QPalette.Button, "#353b44"),
+                      (QPalette.ButtonText, "#e6e6e6"), (QPalette.Highlight, "#3d7bd9"),
+                      (QPalette.HighlightedText, "#ffffff"), (QPalette.ToolTipBase, "#2b3038"),
+                      (QPalette.ToolTipText, "#e6e6e6")):
+        pal.setColor(role, QColor(col))
+    app.setPalette(pal)
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

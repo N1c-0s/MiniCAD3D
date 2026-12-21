@@ -1,0 +1,34 @@
+# MiniCAD 3D
+
+Modeleur 3D pour Windows inspiré d'AutoCAD, écrit en Python avec PySide6.
+
+## Télécharger
+
+La dernière version de **MiniCAD3D.exe** se trouve dans l'onglet [Releases](../../releases).
+Elle se lance d'un double-clic, sans installer Python. Si Windows affiche « Windows a protégé votre ordinateur »,
+cliquez sur « Informations complémentaires » puis « Exécuter quand même » (le fichier n'est pas signé).
+
+## Fonctionnalités
+
+- **Solides 3D** : BOITE, CYLINDRE, CONE, SPHERE, EXTRUSION de profils
+- **Booléens** : UNION, SOUSTRACTION, INTERSECTION
+- **Dessin 2D** : ligne, polyligne, rectangle, cercle, cote
+- **Modification** : déplacer, copier, rotation, effacer, annuler
+- **Vues** : dessus, face, droite, iso SE/SO, orbite, rendu ombré ou filaire
+- Ligne de commande façon AutoCAD, accrochages aux objets, ortho, grille, calques
+- Fichiers `.mcad`, export **DXF** (3D) et **STL** (impression 3D)
+
+Tapez `AIDE` (ou F1) dans le logiciel pour la liste des commandes.
+
+## Lancer depuis le code source
+
+```
+pip install PySide6 numpy manifold3d
+python minicad3d.py
+```
+
+## Construire l'exécutable
+
+- **Sur votre PC** : double-cliquez sur `Construire_EXE.bat`.
+- **Automatiquement** : à chaque envoi sur `main`, GitHub Actions compile l'exe (onglet *Actions*, artefact
+  `MiniCAD3D-windows`). Pour publier une version dans *Releases*, créez un tag `v…` (par exemple `v0.2`).
